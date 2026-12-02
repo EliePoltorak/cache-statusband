@@ -1,4 +1,4 @@
-name: Test
+name: Claude plugin tests
 
 on:
   push:
@@ -16,12 +16,14 @@ permissions:
 
 jobs:
   test:
+    name: Claude plugin tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       # The test file imports its kit from 'claude-code/testing', which the claude binary provides.
-      # Pinned: the kit changes with the binary. No login or secret is needed (checked in a clean Linux container).
+      # Pinned: the kit changes with the binary; bump it deliberately when the mod needs a newer host.
+      # Runs only the Claude mod's tests (hooks/*.test.ts); the grok/ and codex/ suites are not run here. No login or secret is needed (checked in a clean Linux container).
       - uses: actions/setup-node@v4
         with:
           node-version: 22
