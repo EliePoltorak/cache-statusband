@@ -25,7 +25,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      # Installed BEFORE checkout, so npm cannot pick up an .npmrc from the pull request's tree.
+      # Installed before checkout, so nothing in the pull request's tree is in place during the install
+      # (a global install already ignores a project .npmrc; this ordering is belt and braces).
       # The test file imports its kit from 'claude-code/testing', which the claude binary provides.
       # Pinned: the kit changes with the binary; bump it deliberately when the mod needs a newer host.
       - run: npm install -g @anthropic-ai/claude-code@2.1.323
