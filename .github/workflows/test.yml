@@ -6,10 +6,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer run on the same ref makes the older one pointless.
+# On a pull request a newer run makes the older one pointless, so it is cancelled.
+# On main a run that has started is not cancelled (a queued one can still be replaced
+# by a newer push). The workflow name keeps the group from colliding with another workflow's.
 concurrency:
-  group: test-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -20,12 +22,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      # The test file imports its kit from 'claude-code/testing', which the claude binary provides.
-      # Pinned: the kit changes with the binary; bump it deliberately when the mod needs a newer host.
-      # Runs only the Claude mod's tests (hooks/*.test.ts); the grok/ and codex/ suites are not run here. No login or secret is needed (checked in a clean Linux container).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # Installed BEFORE checkout, so npm cannot pick up an .npmrc from the pull request's tree.
+      # The test file imports its kit from 'claude-code/testing', which the claude binary provides.
+      # Pinned: the kit changes with the binary; bump it deliberately when the mod needs a newer host.
       - run: npm install -g @anthropic-ai/claude-code@2.1.323
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # `claude plugin test` runs every *.test.ts / *.test.tsx under the repo root; today that is
+      # only hooks/register.test.ts. The grok/ and codex/ suites (.mjs, .ps1) are not run here (#27).
+      # No login or secret is needed (checked in a clean Linux container).
       - run: claude plugin test
