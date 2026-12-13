@@ -375,7 +375,9 @@ async function resumeStep($) {
   S.resumeAt = 0
   $.ui.invalidate('ui.render')
   // a queue waiting on a compaction takes it in turn, never ahead of the messages already there
-  if (pending || (worthCompacting() && !compacting())) {
+  const left = msLeft(S.lastActivity, ttlMin())
+  const cold = rotatedCold() || reopenedCold() || (left !== null && left <= 0)
+  if (pending || (settings.guard && cold && !justCompacted && worthCompacting() && !compacting())) {
     compactThenSend($, { text: 'Resume', origin: { kind: 'plugin', name: 'cache-keeper auto-resume' } }, true)
     return
   }
@@ -506,6 +508,7 @@ async function runCompactThenSend($) {
       if (!refused(r)) return markCompacted()
       refusedAt = S.ctx
       compactTriedAt = now
+      rememberLast($)
     }, () => {}) // a failure after the deadline has no one waiting
     const timeout = new Promise((resolve) => $.clock.after(COMPACT_DEADLINE, () => resolve(TIMED_OUT)))
     const r = await Promise.race([run, timeout])
@@ -523,6 +526,7 @@ async function runCompactThenSend($) {
       // the context did not shrink: no retry until it has grown 100k more, and the log says so
       compactTriedAt = now
       refusedAt = S.ctx
+      rememberLast($)
       if (unattended) coldLog($, { action: 'compact-skipped', before, reason: clip(String(r.text), 160) })
       $.ui.toast('Not compacted (' + clip(String(r.text), 80) + '), so the message goes as typed.', { timeoutMs: 8000 })
     } else {
@@ -780,6 +784,7 @@ function myHeartbeat() {
     ctx: S.ctx,
     window: S.window,
     ttlMin: ttlMin(),
+    floor: S.floor, refusedAt, compactTriedAt,
     lastActivity: S.lastActivity,
     rotated: rotatedCold() || reopenedCold(),
     // cacheState reads this as when the cache went cold
@@ -929,6 +934,11 @@ async function refreshPlan($) {
 // An opened or resumed session has sent nothing yet, so measure its first request from the
 // transcript: the last main-loop reply's usage is what that request re-reads, and its time
 // says how long the cache has been idle. A compaction after it leaves its own smaller size.
+function reportedTtl(split) {
+  if (!split) return 0
+  return split.ephemeral_1h_input_tokens > 0 ? 60 : split.ephemeral_5m_input_tokens > 0 ? 5 : 0
+}
+
 export function lastContext(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {
     let j
@@ -943,7 +953,10 @@ export function lastContext(lines) {
     if (j.type === 'system' && j.subtype === 'compact_boundary' && meta && meta.postTokens) return { ctx: meta.postTokens, at, compacted: true }
     const u = j.type === 'assistant' && j.message && j.message.usage
     // the next request re-reads that reply too, so its output counts
-    if (u && totalInput(u) > 0) return { ctx: totalInput(u) + (u.output_tokens || 0), at, model: j.message.model, effort: typeof j.effort === 'string' ? j.effort : '' }
+    if (u && totalInput(u) > 0) {
+      const ttl = reportedTtl(u.cache_creation)
+      return { ...(ttl ? { ttl } : {}), ctx: totalInput(u) + (u.output_tokens || 0), at, model: j.message.model, effort: typeof j.effort === 'string' ? j.effort : '' }
+    }
   }
   return null
 }
@@ -959,7 +972,7 @@ async function rememberLast($) {
   if (!S.id || !S.ctx) return
   try {
     // the chat's cold rewrites too, so their cost survives a reopen
-    await $.store.set('last:' + S.id, { ctx: S.ctx, at: S.lastActivity, model: S.model, effort: S.effort, cold: S.coldRestarts.slice(-50) })
+    await $.store.set('last:' + S.id, { ctx: S.ctx, at: S.lastActivity, floor: S.floor, refusedAt, compactTriedAt, model: S.model, effort: S.effort, cold: S.coldRestarts.slice(-50) })
   } catch {
     // another session holds the store's lock: the next request writes it
   }
@@ -995,6 +1008,16 @@ async function seedFromTranscript($, path) {
     }
   }
   if (!found) return
+  const guard = liveHb && liveHb.floor !== undefined && (!last || (liveHb.updatedAt >= last.at && liveHb.updatedAt >= (last.compactTriedAt || 0))) ? liveHb : last
+  if (guard) {
+    S.floor = Number.isSafeInteger(guard.floor) && guard.floor > 0 ? guard.floor : 0
+    refusedAt = Number.isSafeInteger(guard.refusedAt) && guard.refusedAt > 0 ? guard.refusedAt : 0
+    compactTriedAt = Number.isFinite(guard.compactTriedAt) && guard.compactTriedAt <= now ? guard.compactTriedAt : 0
+  }
+  if (found.ttl) {
+    S.ttlMin = found.ttl
+    S.ttlSource = 'reported by the API'
+  }
   S.ctx = found.ctx
   if (found.model && !S.model) S.model = found.model // the session's own model wins: it may have been switched
   if (found.effort) S.effort = found.effort
@@ -1121,6 +1144,9 @@ async function keepWarmStep($) {
   S.pingUsd += requestCost(u, S.model, ttl)
   // A ping that writes instead of reading did not hit the cache: stop paying for it
   if ((u.cache_creation_input_tokens || 0) > 0.1 * Math.max(1, u.cache_read_input_tokens || 0)) {
+    const written = u.cache_creation_input_tokens
+    S.coldRestarts.push({ at: now, tokens: written, usd: rewriteCost(written, S.model, ttl), gapMin: Math.round((now - S.lastActivity) / MIN) })
+    await rememberLast($)
     const hint = !settings.ttlMin && S.ttlSource === 'default' && ttl === 60 ? `; on the 5-minute API cache run /${names.cache} ttl 5, which sets every session` : ''
     return stopKeepWarm($, `the ping wrote ${tokens(u.cache_creation_input_tokens)} tokens instead of reading the cache${hint}`)
   }
@@ -1190,7 +1216,7 @@ function statusText() {
   if (S.rateLimits.length) lines.push(`Plan limits used: ${limitsText(S.rateLimits)}.`)
   lines.push(S.fable ? `Fable weekly: ${Math.round(S.fable.percentUsed)}% used.` : `Fable weekly: no reading yet${planWhy && planWhy !== 'ok' ? ` (last check: ${planWhy})` : ''}.`)
   lines.push(`Session cost so far: ${money(S.costUsd)}. Cold restarts this session: ${S.coldRestarts.length} (${money(S.coldRestarts.reduce((a, c) => a + c.usd, 0))}).`)
-  lines.push(`Cold-send guard: ${settings.guard ? 'on' : 'off'} for contexts over ${tokens(settings.bigTokens)} tokens (a cold send compacts first, yours included, once the chat is 100k tokens past its last compaction, or past one the compactor refused (a reopen, /resume or mod reload forgets a refusal, and usually the last compaction too); asks only when an attachment would be dropped). Alerts: ${settings.alerts ? 'on' : 'off'}.`)
+  lines.push(`Cold-send guard: ${settings.guard ? 'on' : 'off'} for contexts over ${tokens(settings.bigTokens)} tokens (a cold send compacts first, yours included, once the chat is 100k tokens past its last compaction, or past one the compactor refused; asks only when an attachment would be dropped). Alerts: ${settings.alerts ? 'on' : 'off'}.`)
   lines.push(`Auto keep warm: ${settings.autoWarmHours ? `on, until ${settings.autoWarmHours}h after the last turn, for contexts over ${tokens(settings.bigTokens)}${S.autoWarm ? '' : ' (off in this session)'}` : 'off'}.`)
   lines.push(`Settings: /${names.cache} ttl 5|60|auto, /${names.cache} guard on|off, /${names.cache} big 150k, /${names.cache} alerts on|off, /${names.cache} autowarm 8|off. Board: /${names.board}.`)
   return lines.join('\n')
@@ -1286,6 +1312,8 @@ export function register(on, options = {}) {
       justCompacted = false
       compactedCold = false
       S.floor = 0
+      S.ttlMin = 60
+      S.ttlSource = 'default'
     }
     // a cleared chat is empty, and a resumed one is measured from its own record below: the last chat's
     // size would make either look worth compacting until a turn measures it. A fork is a copy, so it keeps it
@@ -1357,7 +1385,9 @@ export function register(on, options = {}) {
     // and an sdk prompt outside the desktop app with no surface is a plain -p run: its prompt is the person's, and
     // dropping it could end the run. The app's own sdk turns still compact first, whether or not it has attached yet.
     const headless = !!e.origin && e.origin.kind === 'sdk' && entry !== 'claude-desktop' && !(await $.session.surfaces().catch(() => [])).length
-    const notice = !!e.isMeta && (!e.origin || e.origin.kind === 'unclassified')
+    // Self-wakes use the same origin. Only pass through the known silent follow-ups.
+    const notice = !!e.isMeta && (!e.origin || e.origin.kind === 'unclassified' ||
+      (e.origin.kind === 'task-notification' && /^The (?:user stopped the ultrareview session above|ultraplan note above reports what happened to the plan)\. Do not respond to /.test(String(e.text))))
     const maybePerson = !notice && (!e.origin || fromUser || headless || e.origin.kind === 'unclassified' || (e.origin.kind === 'auto-continuation' && !e.isMeta))
     // an unclassified prompt may be the person's (through a channel the engine cannot attest) or a teammate's (its drain
     // stamps none): a resend could carry neither its provenance nor the person's, so it goes as typed and never waits
@@ -1494,13 +1524,10 @@ export function register(on, options = {}) {
     S.model = u.model || S.model
     const afterCompact = justCompacted
     justCompacted = false
-    // The API names the TTL each write used, when the usage carries that split. The engine's turn
-    // usage does not today, so without /cache ttl the window stays on its 60-minute default
-    const split = u.cache_creation
-    if (split && !settings.ttlMin) {
-      if ((split.ephemeral_1h_input_tokens || 0) > 0) S.ttlMin = 60
-      else if ((split.ephemeral_5m_input_tokens || 0) > 0) S.ttlMin = 5
-      if (written > 0) S.ttlSource = 'reported by the API'
+    const reported = reportedTtl(u.cache_creation)
+    if (reported) {
+      S.ttlMin = reported
+      S.ttlSource = 'reported by the API'
     }
     if (afterCompact) {
       // the first request after a compaction writes the new, shorter context: expected,
@@ -1598,7 +1625,8 @@ export function register(on, options = {}) {
     } else if (epoch === chatEpoch) {
       // a typed /compact the compactor refused: the cold-wake path must not try the same size again
       refusedAt = S.ctx
-      compactTriedAt = await $.clock.now()
+      compactTriedAt = now
+      await rememberLast($)
     }
     return r
   })

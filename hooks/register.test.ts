@@ -480,6 +480,8 @@ for (const [ttl, hint] of [['', true], ['ttl 60', false], ['measured', false], [
     await clock.advance(53 * 60000)
     const stop = seen.toasts.find((t) => /Keep warm off/.test(t)) ?? ''
     expect(stop).toMatch(/instead of reading the cache/)
+    const status: any = await $.command.run({ command: 'cache', args: '' })
+    expect(status.text).toContain('Cold restarts this session: 1')
     if (hint) expect(stop).toMatch(/\/cache ttl 5/)
     else expect(stop).not.toMatch(/ttl 5/)
   })
@@ -2149,3 +2151,59 @@ test('a fork of a big chat idle past its cache lifetime compacts first for a pee
   expect(seen.compacts).toBe(1)
 })
 
+
+test('the last assistant usage can report its cache window on reopen', async () => {
+  const row = (minutes: number) => JSON.stringify({ type: 'assistant', message: { usage: {
+    cache_creation_input_tokens: 500, cache_creation: { ephemeral_1h_input_tokens: minutes === 60 ? 500 : 0, ephemeral_5m_input_tokens: minutes === 5 ? 500 : 0 },
+  } } })
+  expect(lastContext([row(60), row(5)])?.ttl).toBe(5)
+  expect(lastContext([row(5), row(60)])?.ttl).toBe(60)
+})
+
+for (const field of ['floor', 'refusedAt']) {
+  test(`a reopened chat retains its ${field} for the growth check`, SETUP, async ($, on) => {
+    const kept = new Map<string, unknown>()
+    const { clock, seen } = engine($, on, { label: 'A' }, kept)
+    kept.set('last:sid-test', { ctx: 300000, at: 1, [field]: 240000 })
+    await clock.advance(77 * 60000)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    const r = await $.prompt.submit({ text: 'next', origin: COMPOSER, wait: false } as never)
+    expect('drop' in (r as object)).toBe(false)
+    await clock.advance(100)
+    expect(seen.compacts).toBe(0)
+  })
+}
+
+test('a silent ultrareview note keeps its metadata even behind a cold send', SETUP, async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  kept.set('last:sid-test', { ctx: 300000, at: 1 })
+  await clock.advance(77 * 60000)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'first', origin: PEER, wait: false } as never)
+  const r = await $.prompt.submit({ text: 'The user stopped the ultrareview session above. Do not respond to the stop notification.', origin: { kind: 'task-notification' }, isMeta: true, wait: false } as never)
+  expect('drop' in (r as object)).toBe(false)
+  await clock.advance(100)
+  expect(seen.compacts).toBe(1)
+})
+
+for (const [guard, delay, expected] of [['on', 5, 0], ['off', 80, 0], ['on', 80, 1]] as const) {
+  test(`auto-resume with guard ${guard} after ${delay} minutes runs ${expected} compactions`, { options: { autoResume: true } }, async ($, on) => {
+    const { clock, seen } = engine($, on)
+    on('classic.StopFailure', () => ({}))
+    on('turn.step', async function* () {
+      return { answer: '', toolUses: [], usage: usage({ cache_read_input_tokens: 300000 }) }
+    })
+    await start($, 300000, clock)
+    await $.command.run({ command: 'cache', args: 'guard ' + guard })
+    const it = ($ as any).turn.step({ model: 'claude-opus-5-5', messages: [] })
+    if (it && typeof it[Symbol.asyncIterator] === 'function') for await (const _ of it) void _
+    else await it
+    const resetsAt = new Date((1 + delay) * 60000).toISOString()
+    await $.session.measure({ context: { tokens: 300000, window: 1000000, percent: 30 }, rateLimits: [{ kind: 'five_hour', percentUsed: 100, resetsAt }], changed: [] } as never)
+    await ($ as any).classic.StopFailure({ error: 'rate_limit', error_details: "You've hit your usage limit" })
+    await clock.advance((delay + 2) * 60000)
+    expect(seen.submits).toEqual(['Resume'])
+    expect(seen.compacts).toBe(expected)
+  })
+}
