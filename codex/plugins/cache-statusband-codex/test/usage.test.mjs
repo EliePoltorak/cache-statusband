@@ -443,8 +443,14 @@ test("resolves a runnable Codex command from CODEX_BIN or the Windows PATH", { s
   // A program can run from a UNC folder, so a shared codex.exe gets its own.
   assert.equal(resolveCodexLaunch({ CODEX_BIN: "\\\\server\\share\\codex.exe" }, "win32").cwd, "\\\\server\\share\\");
   // A relative PATH entry resolves against the current folder, so it is never searched.
-  if (process.platform === "win32") {
+  // On Windows CI the checkout and temp directory can be on different drives,
+  // in which case relative() would return an absolute path. Stay on the fixture drive.
+  const cwd = process.cwd();
+  try {
+    process.chdir(root);
     assert.throws(() => resolveCodexLaunch({ PATH: relative(process.cwd(), other) }, "win32"), (error) => error.code === "ENOENT");
+  } finally {
+    process.chdir(cwd);
   }
   // An .exe also runs from its own folder with the current-folder guard (it may be a launcher
   // that starts a bare "node", as Bun's is).
