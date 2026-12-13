@@ -1496,8 +1496,11 @@ test('with no ~/.claude-shared/state folder the cold-compact log is not written'
     await clock.advance(77 * 60000)
     await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
     await $.prompt.submit({ text: 'first', origin: PEER, wait: false } as never)
+    const saved = () => [...kept.keys()].filter((k) => k.startsWith('queued:'))
+    expect(saved().length).toBe(1)
     await clock.advance(100)
-    await settle(clock, () => seen.submits.length >= 1)
+    await settle(clock, () => seen.submits.length >= 1 && saved().length === 0)
+    expect(saved().length).toBe(0)
     expect(seen.compacts).toBe(1)
     expect(seen.log).toBe('')
   } finally {
@@ -1781,9 +1784,9 @@ test('a long message that could not be resent or put back is kept whole in a los
     await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
     await $.prompt.submit({ text: big, origin: PEER, wait: false } as never)
     await clock.advance(100)
-    await settle(clock, () => seen.lost.length >= 2)
-    // one whole copy when it was queued (a reload during the compaction would drop it), one when it could not be resent
-    expect(seen.lost.length).toBe(2)
+    await settle(clock, () => seen.lost.length >= 1)
+    // Only the failed delivery gets a permanent file.
+    expect(seen.lost.length).toBe(1)
     expect(seen.lost[0].len).toBeGreaterThan(100 * 1024)
     expect(seen.log).toContain('"textLen"')
   } finally {
@@ -2207,3 +2210,17 @@ for (const [guard, delay, expected] of [['on', 5, 0], ['off', 80, 0], ['on', 80,
     expect(seen.compacts).toBe(expected)
   })
 }
+
+test("recovery puts only the current chat's saved messages in the box without sending", SETUP, async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  kept.set('queued:sid-test:100:1', { at: 100, text: 'review before sending' })
+  kept.set('queued:other:100:1', { at: 100, text: 'another chat' })
+  await start($, 300000, clock)
+  expect(seen.fills.length).toBe(0)
+  await $.command.run({ command: 'cache', args: 'recover' })
+  expect(seen.fills).toEqual([{ text: 'Recovered drafts (check before sending):\n\nreview before sending', mode: 'append' }])
+  expect(seen.submits.length).toBe(0)
+  expect(kept.has('queued:sid-test:100:1')).toBe(false)
+  expect(kept.has('queued:other:100:1')).toBe(true)
+})

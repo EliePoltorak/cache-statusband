@@ -391,6 +391,59 @@ async function resumeStep($) {
   }
 }
 
+// Save the queue before returning a drop to the host. Recovery is manual: the host
+// may have accepted a resend just before a crash, so automatic replay can duplicate it.
+let queueSeq = 0
+const queuePrefix = (sid) => 'queued:' + encodeURIComponent(sid) + ':'
+
+async function saveQueued($, msg) {
+  if (!msg.sid) return null
+  const key = queuePrefix(msg.sid) + now + ':' + String(++queueSeq).padStart(8, '0') + ':' + Math.random().toString(36).slice(2)
+  try {
+    await $.store.set(key, { at: now, text: msg.text })
+    return key
+  } catch {
+    $.ui.toast('The queue could not be backed up. Keep this chat open until the message is sent.', { timeoutMs: 15000 })
+    return null
+  }
+}
+
+async function forgetQueued($, msg) {
+  try {
+    const key = await msg.saved
+    if (key) await $.store.delete(key)
+  } catch {
+    // A leftover copy is safer than resending a message the host already accepted.
+  }
+}
+
+async function recoverQueued($) {
+  const sid = S.id
+  const epoch = chatEpoch
+  if (!sid || pending || draining) return { text: 'Wait until the current send finishes before recovering messages.' }
+  try {
+    const keys = (await $.store.keys()).filter((k) => k.startsWith(queuePrefix(sid))).sort()
+    const rows = []
+    for (const key of keys) {
+      const row = await $.store.get(key)
+      if (row && typeof row.text === 'string') rows.push({ text: row.text, saved: key })
+    }
+    if (!rows.length) return { text: 'No queued messages to recover in this chat.' }
+    const filled = await boxSerial($, async () => {
+      if (epoch !== chatEpoch || pending || draining) return false
+      const box = await $.prompt.read()
+      if (!box || box.text !== '') return false
+      if (epoch !== chatEpoch || pending || draining) return false
+      return fillBox($, 'Recovered drafts (check before sending):\n\n' + rows.map((row) => row.text).join('\n\n'), 'append')
+    })
+    if (!filled) return { text: 'Recovery needs an empty prompt box in the original chat. The copies are still saved.' }
+    for (const row of rows) await forgetQueued($, row)
+    return { text: 'Recovered into the prompt box. Check the destination and remove anything already sent before submitting.' }
+  } catch {
+    return { text: 'The saved queue is unavailable. Try again later.' }
+  }
+}
+
 // `from` names a sender other than the person (a peer, a task notification): the resend says so,
 // and goes in without `asUser`, so the model reads it as the mod's message, not the person's own words
 // `logged` writes the compaction's outcome to the log, as for an unattended message, whatever the modes
@@ -398,12 +451,13 @@ function compactThenSend($, e, unattended, from = '', logged = false) {
   // the ways to submit it, in order: `true` is asUser, `false` omits it
   const modes = from ? [false] : unattended ? [true, false] : [true]
   const msg = { text: from ? `[${from} message, resent by cache-keeper]\n${e.text}` : e.text, raw: e.text, attachments: e.attachments, unattended, logged: logged || unattended, modes, sid: S.id }
+  msg.saved = saveQueued($, msg)
   const drop = { drop: 'cache-keeper: compacting first on a cold cache; the message is sent again once that finishes' }
   // Claude Code tracks its own timed continue and, dropped, reports that it did not run: say that it still will
   if (e.isMeta && e.origin && e.origin.kind === 'auto-continuation') $.ui.toast("Claude Code may say its automatic continue did not run: cache-keeper is compacting this cold chat first and sends the continue after it.", { timeoutMs: 15000 })
   // a compaction is already under way: this message waits behind the ones before it
   // every message that joins a queue is logged with its text: it has been dropped, so a reload would leave no other copy
-  if (pending) return coldLog($, { origin: sender(e), action: 'queued-behind-compact', text: e.text, sid: S.id }), pending.push(msg), drop
+  if (pending) return coldLog($, { origin: sender(e), action: 'queued-behind-compact', text: e.text, sid: S.id }), pending.push(msg), msg.saved.then(() => drop)
   pending = [msg]
   // the head is the one message no other line records: it has already been dropped, so its text is logged
   coldLog($, { origin: sender(e), action: 'queued-head', text: e.text, sid: S.id })
@@ -411,7 +465,7 @@ function compactThenSend($, e, unattended, from = '', logged = false) {
   const epoch = chatEpoch
   // a throw must not leave the queue set, or every later message would wait forever: send what is left as is
   $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
-  return drop
+  return msg.saved.then(() => drop)
 }
 
 // Who sent a prompt, for the resend's first line and the log: the kind, and a plugin's or server's name
@@ -454,8 +508,7 @@ function coldLog($, fields) {
       if (!logDir) return
       // a message neither resent nor put back has the log as its only copy: its whole text goes first to a
       // file of its own, never trimmed, so a clipped line or a failed log write cannot take it.
-      // A queued message too long for the log line gets one as well, when queued, in case a reload drops the queue
-      if (fields.action === 'not-resent' || (text.textLen && /^queued/.test(String(fields.action || '')))) {
+      if (fields.action === 'not-resent') {
         try {
           await $.fs.write(`${home.replace(/\\/g, '/')}/.claude-shared/state/cache-keeper-lost-${sid || 'unknown'}-${now}-${++lostSeq}.txt`, fields.text)
         } catch {
@@ -576,7 +629,10 @@ function boxSerial($, job) {
 }
 function putBack($, back) {
   return boxSerial($, () => putBackNow($, back)).then(async (ok) => {
-    if (ok) return true
+    if (ok) {
+      for (const msg of back) forgetQueued($, msg)
+      return true
+    }
     // refused or timed out: nothing went in, so the log holds the only copy
     back.forEach((m) => coldLog($, { action: 'not-resent', text: m.text, sid: m.sid }))
     return false
@@ -723,7 +779,9 @@ async function resend($, msg, epoch = chatEpoch) {
     }
     // a refused submit (Stop, a host limit, another hook) resolves { drop }: never retried under another
     // identity, which could start a turn the person cancelled; it goes back to the prompt box instead
-    return !(r && r.drop !== undefined)
+    if (r && r.drop !== undefined) return false
+    forgetQueued($, msg)
+    return true
   }
   return false
 }
@@ -1064,7 +1122,7 @@ async function readFleet($) {
   // a chat untouched for a month will not be reopened to send: drop its record
   if (now - lastPrune > 60 * MIN) {
     lastPrune = now
-    for (const k of all.filter((k) => k.startsWith('last:'))) {
+    for (const k of all.filter((k) => k.startsWith('last:') || k.startsWith('queued:'))) {
       const r = await $.store.get(k)
       if (!r || now - (r.at || now) > LAST_KEEP) await $.store.delete(k)
     }
@@ -1280,6 +1338,13 @@ export function register(on, options = {}) {
       // no transcript yet: the first prompt sets it
     }
     names.cache = (await registerCommand($, 'cache', 'Cache Keeper status and settings', '[ttl 5|60|auto] [guard on|off] [big 150k] [alerts on|off]')) || names.cache
+    try {
+      if (S.id && (await $.store.keys()).some((k) => k.startsWith(queuePrefix(S.id)))) {
+        $.ui.toast(`Saved queue found. Use /${names.cache} recover to inspect it before resending.`, { timeoutMs: 15000 })
+      }
+    } catch {
+      // A busy store must not prevent startup.
+    }
     names.keepwarm = (await registerCommand($, 'keepwarm', 'Keep this session\'s prompt cache warm (default 4 hours), or /keepwarm off (also stops auto keep warm here)', '[hours|off]', true)) || names.keepwarm
     names.board = (await registerCommand($, 'board', 'Every local Claude Code session: state, context, cache, cost', '', true)) || names.board
     names.handoff = (await registerCommand($, 'handoff', 'Session handoff, then clear this chat and continue with it (/handoff continue)', '[continue]')) || names.handoff
@@ -1705,6 +1770,7 @@ export function register(on, options = {}) {
   on('command.run', { command: ['cache', 'ck-cache'] }, async ($, e) => {
     now = await $.clock.now()
     const [key, value] = String(e.args || '').trim().toLowerCase().split(/\s+/)
+    if (key === 'recover') return recoverQueued($)
     if (key === 'ttl') {
       settings.ttlMin = value === '5' ? 5 : value === '60' ? 60 : 0
     } else if (key === 'guard' || key === 'alerts') {
