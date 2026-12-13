@@ -50,6 +50,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # The installer test registers a local marketplace in an isolated CODEX_HOME.
+      - if: runner.os == 'Windows'
+        run: npm install -g @openai/codex@0.177.4
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
