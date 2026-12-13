@@ -1483,3 +1483,21 @@ test("both hooks run when started through a junction or link to the plugin folde
     assert.equal(stdout.trim(), "{}", `${hook} printed nothing when started through a link`);
   }
 });
+
+test("Windows hook launchers run from a plugin path with spaces outside the project", { skip: process.platform !== "win32" }, async (t) => {
+  const root = await fixtureRoot(t);
+  const plugin = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const link = join(root, "linked plugin");
+  await symlink(plugin, link, "junction");
+  const { hooks } = JSON.parse(await readFile(join(link, "hooks", "hooks.json"), "utf8"));
+  // A non-executable in the project would break either launch if cmd searched there.
+  await writeFile(join(root, "node.exe"), "");
+  for (const kind of ["SessionStart", "Stop"]) {
+    const command = hooks[kind][0].hooks[0].commandWindows.replace("${PLUGIN_ROOT}", link);
+    const stdout = execFileSync(process.env.ComSpec, ["/d", "/s", "/c", `"${command}"`], {
+      cwd: root, windowsVerbatimArguments: true, env: { ...process.env, CODEX_HOME: root },
+      input: JSON.stringify({ source: "compact" }), encoding: "utf8", timeout: 10000,
+    });
+    assert.equal(stdout.trim(), "{}");
+  }
+});
