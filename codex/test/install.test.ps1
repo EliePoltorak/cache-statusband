@@ -1363,9 +1363,13 @@ exit /b 0
     }
     $saved = @{}
     foreach ($name in $settings.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
+    # The hook writes UTF-8 (Codex reads it so); read it that way here too, or a typographic quote in the home path turns into mojibake.
+    $savedEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     try {
       return (('{"hook_event_name":"SessionStart","source":"startup","session_id":"journey"}' | & node (Join-Path (Get-InstalledPlugin $Context) "hooks\session-start.mjs")) -join "")
     } finally {
+      [Console]::OutputEncoding = $savedEncoding
       foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     }
   }
