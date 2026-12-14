@@ -92,6 +92,21 @@ test("--install when the clone is already at the pending commit just starts the 
   assert.equal((await w.record()).head, w.pending);
 });
 
+test("--install is not affected by a replace ref for the pending commit: HEAD and the files are the real commit's", needsPwsh, async (t) => {
+  const w = await world(t);
+  w.git(w.clone, "fetch", "origin", "main");
+  w.git(w.clone, "checkout", "-q", "-b", "fake");
+  await writeFile(join(w.clone, "pending.txt"), "replaced content");
+  w.git(w.clone, "add", ".");
+  w.git(w.clone, "commit", "-m", "fake");
+  const fake = w.git(w.clone, "rev-parse", "HEAD");
+  w.git(w.clone, "checkout", "-q", "main");
+  w.git(w.clone, "replace", w.pending, fake);
+  assert.equal((await w.install()).code, 0);
+  assert.equal(w.head(), w.pending);
+  assert.equal(await readFile(join(w.clone, "pending.txt"), "utf8"), "the commit that passed its checks");
+});
+
 const refusals = [
   ["the pending commit is not in upstream main's history", async (w) => {
     w.git(w.work, "checkout", "-b", "side", w.first);
@@ -101,6 +116,7 @@ const refusals = [
   }, /upstream main's history/],
   ["the clone has local changes", async (w) => { await writeFile(join(w.clone, "stray.txt"), "mine"); }, /local changes/],
   ["the clone is not on main", async (w) => { w.git(w.clone, "checkout", "-b", "other"); }, /not on branch main/],
+  ["the clone's own config defines a filter driver", async (w) => { w.git(w.clone, "config", "--local", "filter.x.smudge", "cat"); }, /filter driver/],
   ["the clone has diverged", async (w) => { w.git(w.clone, "commit", "--allow-empty", "-m", "mine"); }, /diverged/],
   ["an ignored file would be overwritten", async (w) => {
     await appendFile(join(w.clone, ".git", "info", "exclude"), "pending.txt\n");

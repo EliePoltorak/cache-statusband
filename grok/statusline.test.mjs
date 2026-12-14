@@ -1121,6 +1121,7 @@ describe("auto-update", () => {
     ["the clone has an untracked file", (w) => writeFileSync(join(w.clone, "new.txt"), "x\n"), /dirty|clean|changes/i],
     ["the clone has a commit upstream does not have", (w) => { writeFileSync(join(w.clone, "local.txt"), "x\n"); w.git(w.clone, "add", "local.txt"); w.git(w.clone, "commit", "-m", "local"); }, /ancestor|diverged|fast-forward/i],
     ["the clone is not on main", (w) => w.git(w.clone, "checkout", "-q", "-b", "other"), /branch/i],
+    ["the clone's own config defines a filter driver", (w) => w.git(w.clone, "config", "--local", "filter.x.smudge", "cat"), /filter/i],
     ["an ignored file in the clone would be overwritten", (w) => { appendFileSync(join(w.clone, ".git", "info", "exclude"), "ignored.txt\n"); writeFileSync(join(w.clone, "ignored.txt"), "mine\n"); }, /refused/],
   ];
   for (const [title, arrange, reason] of refusals) {
@@ -1140,6 +1141,27 @@ describe("auto-update", () => {
       if (title.includes("changed tracked")) assert.equal(readFileSync(join(world.clone, "notes.txt"), "utf8"), "edited\n");
     });
   }
+
+  it("a replace ref for the verified commit does not change what the clone ends up with", async () => {
+    const world = makeWorld();
+    // A look-alike of the second commit with other content, put in its place by a replace ref.
+    world.git(world.clone, "checkout", "-q", "-b", "fake");
+    writeFileSync(join(world.clone, "grok", "statusline.mjs"), "process.stdout.write('REPLACED\\n');\n");
+    writeFileSync(join(world.clone, "ignored.txt"), "replaced\n");
+    world.git(world.clone, "add", ".");
+    world.git(world.clone, "commit", "-m", "fake");
+    const fake = world.head();
+    world.git(world.clone, "checkout", "-q", "main");
+    world.git(world.clone, "fetch", "origin", "main");
+    world.git(world.clone, "replace", world.second, fake);
+    world.status();
+    const state = await world.finished();
+    assert.equal(state.result, "updated");
+    assert.equal(world.head(), world.second);
+    const real = world.git(world.root, "--git-dir", upstream.up, "show", `${world.second}:ignored.txt`);
+    assert.equal(readFileSync(join(world.clone, "ignored.txt"), "utf8").trim(), real);
+    assert.match(readFileSync(join(world.clone, "grok", "statusline.mjs"), "utf8"), /UPDATED-MARKER/);
+  });
 
   it("the opt-out CACHE_STATUSBAND_AUTO_UPDATE=0 starts no worker", async () => {
     const world = makeWorld();

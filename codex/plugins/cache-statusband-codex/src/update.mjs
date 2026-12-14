@@ -227,7 +227,8 @@ function gitRunner(clone, env, deadlineAt) {
   const exe = findExe(env, "git");
   // An empty folder as the hooks path: no hook of the clone runs, whatever it holds.
   const noHooks = mkdtempSync(join(tmpdir(), "csb-no-hooks-"));
-  const childEnv = { ...env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", NoDefaultCurrentDirectoryInExePath: "1" };
+  // GIT_NO_REPLACE_OBJECTS: a replace ref in the clone must not swap the verified commit's content for another.
+  const childEnv = { ...env, GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", NoDefaultCurrentDirectoryInExePath: "1" };
   const run = (args) => {
     if (!exe) return { ok: false, out: "", err: "git was not found on PATH" };
     const left = deadlineAt - Date.now();
@@ -251,6 +252,12 @@ function sameFolder(a, b) {
 }
 
 const notTop = "the clone is not the top folder of a git checkout";
+
+// A filter driver in the clone's own config could rewrite checked-out files while HEAD still names the verified commit.
+function filterProblem(git) {
+  const filters = git(["config", "--local", "--get-regexp", "^filter\\."]);
+  return filters.ok && filters.out ? "the clone's own git config defines a filter driver (filter.*), which could rewrite checked-out files" : null;
+}
 
 // Fetches upstream main into a private ref; the caller deletes the ref. Returns the ref or { error }.
 function fetchMain(git) {
@@ -280,6 +287,8 @@ function applyFastForward(git, sha) {
 function fastForward({ clone, sha, git }) {
   const top = git(["rev-parse", "--show-toplevel"]);
   if (!top.ok || !sameFolder(top.out, clone)) return notTop;
+  const filters = filterProblem(git);
+  if (filters) return filters;
   const fetched = fetchMain(git);
   if (fetched.error) return fetched.error;
   const got = git(["rev-parse", "--verify", "--quiet", `${fetched.ref}^{commit}`]);
@@ -306,6 +315,8 @@ export async function runInstall({ home, env = process.env, runGit, stderr = pro
   try {
     const top = git(["rev-parse", "--show-toplevel"]);
     if (!top.ok || !sameFolder(top.out, config.clone)) return refuse(notTop);
+    const filters = filterProblem(git);
+    if (filters) return refuse(filters);
     const fetched = fetchMain(git);
     if (fetched.error) return refuse(fetched.error);
     // The pending commit must be in upstream main's own history: that is what the checks vouched for.
