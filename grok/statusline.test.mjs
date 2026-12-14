@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { after, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
@@ -1051,6 +1051,20 @@ describe("auto-update", () => {
       [`${API}/commits/main`]: { body: { sha } },
       [`${API}/commits/${sha}/check-runs?per_page=100`]: { body: { total_count: runs.length, check_runs: runs } },
     }));
+    // A private copy of upstream with one more commit (and the API naming it), for a test that needs the verified commit to differ.
+    world.upstreamWith = (file, text) => {
+      const copy = join(root, "copy.git");
+      const work = join(root, "copy-work");
+      world.git(root, "clone", "--bare", upstream.up, copy);
+      world.git(root, "clone", copy, work);
+      mkdirSync(dirname(join(work, file)), { recursive: true });
+      writeFileSync(join(work, file), text);
+      world.git(work, "add", ".");
+      world.git(work, "commit", "-m", "three");
+      world.git(work, "push", "origin", "main");
+      writeFileSync(world.config, readFileSync(world.config, "utf8").replace(pathToFileURL(upstream.up.replace(/\.git$/, "")).href, pathToFileURL(copy.replace(/\.git$/, "")).href));
+      world.routes(world.git(work, "rev-parse", "HEAD"));
+    };
     world.routes();
     world.head = () => world.git(world.clone, "rev-parse", "HEAD");
     world.requests = () => (existsSync(world.log) ? readFileSync(world.log, "utf8").trim().split("\n").filter(Boolean) : []);
@@ -1124,6 +1138,9 @@ describe("auto-update", () => {
     ["the clone has a commit upstream does not have", (w) => { writeFileSync(join(w.clone, "local.txt"), "x\n"); w.git(w.clone, "add", "local.txt"); w.git(w.clone, "commit", "-m", "local"); }, /ancestor|diverged|fast-forward/i],
     ["the clone is not on main", (w) => w.git(w.clone, "checkout", "-q", "-b", "other"), /branch/i],
     ["the clone's own config defines a filter driver", (w) => w.git(w.clone, "config", "--local", "filter.x.smudge", "cat"), /filter/i],
+    ["the clone's info/attributes assigns a filter", (w) => appendFileSync(join(w.clone, ".git", "info", "attributes"), "notes.txt filter=x\n"), /info\/attributes.*filter/],
+    ["the verified commit's .gitattributes assigns a filter", (w) => w.upstreamWith(".gitattributes", "*.txt filter=x\n"), /verified commit.*filter.*\.gitattributes/],
+    ["a nested .gitattributes of the verified commit sets a filter", (w) => w.upstreamWith("a/b/.gitattributes", "*.txt filter\n"), /a\/b\/\.gitattributes/],
     ["an ignored file in the clone would be overwritten", (w) => { appendFileSync(join(w.clone, ".git", "info", "exclude"), "ignored.txt\n"); writeFileSync(join(w.clone, "ignored.txt"), "mine\n"); }, /refused/],
   ];
   for (const [title, arrange, reason] of refusals) {
@@ -1163,6 +1180,18 @@ describe("auto-update", () => {
     const real = world.git(world.root, "--git-dir", upstream.up, "show", `${world.second}:ignored.txt`);
     assert.equal(readFileSync(join(world.clone, "ignored.txt"), "utf8").trim(), real);
     assert.match(readFileSync(join(world.clone, "grok", "statusline.mjs"), "utf8"), /UPDATED-MARKER/);
+  });
+
+  it("the user's global git config and global attributes naming a filter do not run it: the update still applies", async () => {
+    const world = makeWorld();
+    const attributes = join(world.root, "global-attributes");
+    writeFileSync(attributes, "ignored.txt filter=x\n");
+    appendFileSync(world.config, `[filter "x"]\n\tsmudge = echo FILTERED\n[core]\n\tattributesFile = ${attributes.replaceAll("\\", "/")}\n`);
+    world.status();
+    const state = await world.finished();
+    assert.equal(state.result, "updated");
+    assert.equal(world.head(), world.second);
+    assert.equal(readFileSync(join(world.clone, "ignored.txt"), "utf8"), world.git(world.root, "--git-dir", upstream.up, "show", `${world.second}:ignored.txt`) + "\n");
   });
 
   it("the opt-out CACHE_STATUSBAND_AUTO_UPDATE=0 starts no worker", async () => {

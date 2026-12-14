@@ -110,6 +110,16 @@ test("--install is not affected by a replace ref for the pending commit: HEAD an
   assert.equal(await readFile(join(w.clone, "pending.txt"), "utf8"), "the commit that passed its checks");
 });
 
+test("--install still updates when the user's global git config and global attributes name a filter: the filter does not run", needsPwsh, async (t) => {
+  const w = await world(t);
+  const attributes = join(w.root, "global-attributes");
+  await writeFile(attributes, "pending.txt filter=x\n");
+  await appendFile(w.env.GIT_CONFIG_GLOBAL, `[filter "x"]\n\tsmudge = echo FILTERED\n[core]\n\tattributesFile = ${attributes.replaceAll("\\", "/")}\n`);
+  assert.equal((await w.install()).code, 0);
+  assert.equal(w.head(), w.pending);
+  assert.equal(await readFile(join(w.clone, "pending.txt"), "utf8"), "the commit that passed its checks");
+});
+
 const refusals = [
   ["the pending commit is not in upstream main's history", async (w) => {
     w.git(w.work, "checkout", "-b", "side", w.first);
@@ -120,6 +130,15 @@ const refusals = [
   ["the clone has local changes", async (w) => { await writeFile(join(w.clone, "stray.txt"), "mine"); }, /local changes/],
   ["the clone is not on main", async (w) => { w.git(w.clone, "checkout", "-b", "other"); }, /not on branch main/],
   ["the clone's own config defines a filter driver", async (w) => { w.git(w.clone, "config", "--local", "filter.x.smudge", "cat"); }, /filter driver/],
+  ["the clone's info/attributes assigns a filter", async (w) => { await appendFile(join(w.clone, ".git", "info", "attributes"), "pending.txt filter=x\n"); }, /info\/attributes.*filter driver/],
+  ["the verified commit's .gitattributes assigns a filter", async (w) => {
+    await w.setup({ pendingInstall: await w.commit(".gitattributes", "# a comment\n*.txt filter=x\n") });
+    w.git(w.work, "push", w.up, "main");
+  }, /verified commit assigns a filter driver.*\.gitattributes/],
+  ["a nested .gitattributes of the verified commit sets a filter", async (w) => {
+    await w.setup({ pendingInstall: await w.commit("deep/dir/.gitattributes", "*.txt filter\n") });
+    w.git(w.work, "push", w.up, "main");
+  }, /deep\/dir\/\.gitattributes/],
   ["--revision is missing", async () => {}, /--revision/, null],
   ["--revision names another commit than the pending one", async () => {}, /no longer the pending one; start Codex again for a fresh notice/, "a".repeat(40)],
   ["the clone has diverged", async (w) => { w.git(w.clone, "commit", "--allow-empty", "-m", "mine"); }, /diverged/],

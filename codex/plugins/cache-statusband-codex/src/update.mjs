@@ -10,10 +10,10 @@
 // already launches), so it fast-forwards that clone.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { constants as osConstants, setPriority, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { renameWithRetry } from "./atomic.mjs";
 import { acquireLock } from "./lock.mjs";
@@ -226,20 +226,25 @@ function findExe(env, name) {
 
 function gitRunner(clone, env, deadlineAt) {
   const exe = findExe(env, "git");
-  // An empty folder as the hooks path: no hook of the clone runs, whatever it holds.
-  const noHooks = mkdtempSync(join(tmpdir(), "csb-no-hooks-"));
+  // An empty folder as the hooks path (no hook of the clone runs, whatever it holds) and an empty
+  // attributes file standing in for the user's global one (so only the clone's own attributes can name a filter).
+  const scratch = mkdtempSync(join(tmpdir(), "csb-git-"));
+  const noHooks = join(scratch, "hooks");
+  const noAttributes = join(scratch, "attributes");
+  mkdirSync(noHooks);
+  writeFileSync(noAttributes, "");
   // GIT_NO_REPLACE_OBJECTS: a replace ref in the clone must not swap the verified commit's content for another.
-  const childEnv = { ...env, GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", NoDefaultCurrentDirectoryInExePath: "1" };
+  const childEnv = { ...env, GIT_NO_REPLACE_OBJECTS: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", NoDefaultCurrentDirectoryInExePath: "1" };
   const run = (args) => {
     if (!exe) return { ok: false, out: "", err: "git was not found on PATH" };
     const left = deadlineAt - Date.now();
     if (left <= 0) return { ok: false, out: "", err: "out of time" };
-    const result = spawnSync(exe, ["-c", "core.askPass=", "-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false", ...args], {
+    const result = spawnSync(exe, ["-c", "core.askPass=", "-c", `core.hooksPath=${noHooks}`, "-c", `core.attributesFile=${noAttributes}`, "-c", "core.fsmonitor=false", ...args], {
       cwd: clone, env: childEnv, encoding: "utf8", shell: false, windowsHide: true, timeout: Math.min(left, 120_000), maxBuffer: 1 << 20,
     });
     return { ok: result.status === 0, out: String(result.stdout ?? "").trim(), err: String(result.stderr || result.error?.message || "").trim().split(/\r?\n/)[0] };
   };
-  run.cleanup = () => rmSync(noHooks, { recursive: true, force: true });
+  run.cleanup = () => rmSync(scratch, { recursive: true, force: true });
   return run;
 }
 
@@ -260,6 +265,31 @@ function filterProblem(git) {
   return filters.ok && filters.out ? "the clone's own git config defines a filter driver (filter.*), which could rewrite checked-out files" : null;
 }
 
+// A filter driver only runs for a path some attributes file gives `filter=`. The user's global and system
+// attributes are switched off in gitRunner; this reads the rest: the clone's .git/info/attributes and the
+// .gitattributes files tracked at HEAD and at the commit about to be checked out. Unsetting it (-filter) is fine.
+const filterAttribute = (text) => text.split(/\r?\n/).some((line) => !line.trimStart().startsWith("#") && line.trim().split(/\s+/).slice(1).some((attribute) => /^filter(=|$)/.test(attribute)));
+
+function attributesProblem(git, clone, sha) {
+  const info = git(["rev-parse", "--git-path", "info/attributes"]);
+  if (!info.ok || !info.out) return "could not locate the clone's info/attributes file";
+  try {
+    if (filterAttribute(readFileSync(resolve(clone, info.out), "utf8"))) return "the clone's .git/info/attributes assigns a filter driver (filter=), which could rewrite checked-out files";
+  } catch (error) {
+    if (error?.code !== "ENOENT") return "could not read the clone's .git/info/attributes";
+  }
+  for (const rev of ["HEAD", sha]) {
+    const listed = git(["ls-tree", "-r", "-z", "--name-only", rev]);
+    if (!listed.ok) return `could not list the files of ${rev === "HEAD" ? "the clone's HEAD" : "the verified commit"}`;
+    for (const path of listed.out.split("\0")) {
+      if (path !== ".gitattributes" && !path.endsWith("/.gitattributes")) continue;
+      const file = git(["show", `${rev}:${path}`]);
+      if (!file.ok || filterAttribute(file.out)) return `${rev === "HEAD" ? "the clone's HEAD" : "the verified commit"} assigns a filter driver (filter=) in ${path}, which could rewrite checked-out files`;
+    }
+  }
+  return null;
+}
+
 // Fetches upstream main into a private ref; the caller deletes the ref. Returns the ref or { error }.
 function fetchMain(git) {
   const ref = `refs/cache-statusband/update-${randomBytes(8).toString("hex")}`;
@@ -271,7 +301,7 @@ const diverged = "the clone is not an ancestor of the verified commit (it has di
 
 // What happened, as one line: "updated" or "up to date", or why not. Applies only a fast-forward of
 // a clean clone on main, only to `sha`, and requires HEAD to end up exactly there.
-function applyFastForward(git, sha) {
+function applyFastForward(git, sha, clone) {
   const branch = git(["symbolic-ref", "--short", "-q", "HEAD"]);
   if (!branch.ok || branch.out !== "main") return "the clone is not on branch main";
   const status = git(["status", "--porcelain"]);
@@ -279,6 +309,8 @@ function applyFastForward(git, sha) {
   const head = git(["rev-parse", "HEAD"]);
   if (head.ok && head.out === sha) return "up to date";
   if (!git(["merge-base", "--is-ancestor", "HEAD", sha]).ok) return diverged;
+  const attributes = attributesProblem(git, clone, sha);
+  if (attributes) return attributes;
   // --no-overwrite-ignore: git refuses rather than replace an ignored file of the user's.
   const merged = git(["merge", "--ff-only", "--no-overwrite-ignore", sha]);
   if (!merged.ok) return `git refused the fast-forward: ${merged.err}`;
@@ -297,7 +329,7 @@ function fastForward({ clone, sha, git }) {
   const got = git(["rev-parse", "--verify", "--quiet", `${fetched.ref}^{commit}`]);
   git(["update-ref", "-d", fetched.ref]);
   if (!got.ok || got.out !== sha) return "the fetched commit differs from the sha the API reported (sha mismatch)";
-  return applyFastForward(git, sha);
+  return applyFastForward(git, sha, clone);
 }
 
 // ---- Codex: the user-invoked install launcher (node <plugin>/src/update.mjs --install --revision <sha> --home <home>) ----
@@ -342,7 +374,7 @@ export async function runInstall({ home, revision, env = process.env, runGit, st
     const inMain = git(["merge-base", "--is-ancestor", sha, fetched.ref]).ok;
     git(["update-ref", "-d", fetched.ref]);
     if (!inMain) return refuse(`commit ${sha.slice(0, 7)} is not in upstream main's history`);
-    const result = applyFastForward(git, sha);
+    const result = applyFastForward(git, sha, config.clone);
     if (result === diverged && git(["merge-base", "--is-ancestor", sha, "HEAD"]).ok) {
       // Grok moved the shared clone past the pending commit: not a divergence. Have the next start look again.
       await recheckNextStart(home);
