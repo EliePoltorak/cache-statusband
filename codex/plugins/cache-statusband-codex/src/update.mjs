@@ -71,8 +71,9 @@ function absolute(path) {
   return /^([a-zA-Z]:[\\/]|[\\/]{2}[^\\/])/.test(path) || (process.platform !== "win32" && path.startsWith("/"));
 }
 
-// One PowerShell single-quoted literal: nothing inside it is expanded, and ' is doubled.
-const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
+// One PowerShell single-quoted literal: nothing inside it is expanded. PowerShell reads the typographic
+// quotes U+2018 U+2019 U+201A U+201B as single quotes too, so each of them is doubled like '.
+const quote = (value) => `'${String(value).replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
 
 // The commit the last daily check vouched for, when it is for this very install and is not the one
 // installed already; otherwise null. The notice and --install both go by this one rule.
@@ -84,7 +85,7 @@ export function pendingInstall(config, state) {
 // The notice (owner approval pending on this wording: keep it in this one function so it can be swapped).
 // The command is this very script, as installed beside the hook that shows the notice.
 export function noticeText({ sha, codexHome }) {
-  return `cache-statusband: version ${sha.slice(0, 7)} passed its checks. To install it, run: node ${quote(fileURLToPath(import.meta.url))} --install --home ${quote(codexHome)}, then re-review the hooks in /hooks if Codex asks.`;
+  return `cache-statusband: version ${sha.slice(0, 7)} passed its checks. To install it, run: node ${quote(fileURLToPath(import.meta.url))} --install --revision ${sha} --home ${quote(codexHome)}, then re-review the hooks in /hooks if Codex asks.`;
 }
 
 async function getJson(fetchImpl, url) {
@@ -266,6 +267,8 @@ function fetchMain(git) {
   return fetched.ok ? { ref } : { error: `could not fetch upstream main: ${fetched.err}` };
 }
 
+const diverged = "the clone is not an ancestor of the verified commit (it has diverged)";
+
 // What happened, as one line: "updated" or "up to date", or why not. Applies only a fast-forward of
 // a clean clone on main, only to `sha`, and requires HEAD to end up exactly there.
 function applyFastForward(git, sha) {
@@ -275,7 +278,7 @@ function applyFastForward(git, sha) {
   if (!status.ok || status.out) return "the clone has local changes (not clean)";
   const head = git(["rev-parse", "HEAD"]);
   if (head.ok && head.out === sha) return "up to date";
-  if (!git(["merge-base", "--is-ancestor", "HEAD", sha]).ok) return "the clone is not an ancestor of the verified commit (it has diverged)";
+  if (!git(["merge-base", "--is-ancestor", "HEAD", sha]).ok) return diverged;
   // --no-overwrite-ignore: git refuses rather than replace an ignored file of the user's.
   const merged = git(["merge", "--ff-only", "--no-overwrite-ignore", sha]);
   if (!merged.ok) return `git refused the fast-forward: ${merged.err}`;
@@ -297,17 +300,33 @@ function fastForward({ clone, sha, git }) {
   return applyFastForward(git, sha);
 }
 
-// ---- Codex: the user-invoked install launcher (node <plugin>/src/update.mjs --install --home <home>) ----
+// ---- Codex: the user-invoked install launcher (node <plugin>/src/update.mjs --install --revision <sha> --home <home>) ----
+
+// lastCheck 0 makes the next SessionStart due again; written like the worker writes, under its lock (no lock, no write).
+async function recheckNextStart(home) {
+  const { state } = codexPaths(home);
+  try {
+    const lock = await acquireLock(`${state}.lock`, { staleMs: LOCK_STALE_MS });
+    if (!lock) return;
+    try {
+      await writeState(state, { ...(await readState(state)), lastCheck: 0 });
+    } finally {
+      await lock.release();
+    }
+  } catch {}
+}
 
 // Brings the clone named in update.json to exactly the commit the last check vouched for, then runs
 // that checkout's installer. A refusal prints one line, changes nothing and returns 1; otherwise the
 // installer's own exit code is returned.
-export async function runInstall({ home, env = process.env, runGit, stderr = process.stderr } = {}) {
+export async function runInstall({ home, revision, env = process.env, runGit, stderr = process.stderr } = {}) {
   const refuse = (why) => { stderr.write(`cache-statusband: ${why}. Nothing was changed.\n`); return 1; };
   const config = home ? await readCodexConfig(home) : null;
   if (!config) return refuse("this install has no usable update.json (it was not installed from a clean git checkout)");
+  if (!revision) return refuse("--revision <full commit id> is missing (use the command from the notice)");
   const sha = pendingInstall(config, await readState(codexPaths(home).state));
   if (!sha) return refuse("no verified update is waiting for this install");
+  if (revision !== sha) return refuse("the update this notice named is no longer the pending one; start Codex again for a fresh notice");
   // Found before anything is touched, so that a missing PowerShell leaves the clone as it was.
   const pwsh = findExe(env, "pwsh");
   if (!pwsh) return refuse("PowerShell (pwsh) was not found on PATH");
@@ -324,6 +343,11 @@ export async function runInstall({ home, env = process.env, runGit, stderr = pro
     git(["update-ref", "-d", fetched.ref]);
     if (!inMain) return refuse(`commit ${sha.slice(0, 7)} is not in upstream main's history`);
     const result = applyFastForward(git, sha);
+    if (result === diverged && git(["merge-base", "--is-ancestor", sha, "HEAD"]).ok) {
+      // Grok moved the shared clone past the pending commit: not a divergence. Have the next start look again.
+      await recheckNextStart(home);
+      return refuse(`the checkout is already at a newer commit (${git(["rev-parse", "HEAD"]).out.slice(0, 7)}); the next Codex start will offer it`);
+    }
     if (result !== "updated" && result !== "up to date") return refuse(result);
   } finally {
     git.cleanup?.();
@@ -336,8 +360,8 @@ export async function runInstall({ home, env = process.env, runGit, stderr = pro
 
 async function main() {
   if (process.argv.includes("--install")) {
-    const at = process.argv.indexOf("--home");
-    process.exit(await runInstall({ home: at > 1 ? process.argv[at + 1] : undefined }));
+    const after = (flag) => { const at = process.argv.indexOf(flag); return at > 1 ? process.argv[at + 1] : undefined; };
+    process.exit(await runInstall({ home: after("--home"), revision: after("--revision") }));
   }
   const args = new Map();
   for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i], process.argv[i + 1]);

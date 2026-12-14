@@ -1372,7 +1372,7 @@ exit /b 0
   # Installs the first commit, publishes a second, lets the hook's worker find it, and returns the notice's command.
   function Start-Journey([string]$Name) {
     $world = New-UpdateWorld $Name
-    $context = @{ World = $world; Home = (Join-Path $testHome "$Name it's home"); Routes = (Join-Path $world.Root "routes.json") }
+    $context = @{ World = $world; Home = (Join-Path $testHome "$Name it's it$([char]0x2019)s home"); Routes = (Join-Path $world.Root "routes.json") }
     & $world.Installer -CodexHome $context.Home -SkipCliLink 3>$null | Out-Null
     $context.Second = Add-UpstreamCommit $world "codex/plugins/cache-statusband-codex/UPDATED.txt"
     $runs = @("Claude plugin tests", "Codex and Grok on ubuntu-latest", "Codex and Grok on windows-latest") | ForEach-Object -Begin { $id = 0 } -Process {
@@ -1401,7 +1401,7 @@ exit /b 0
     $match = [regex]::Match([string]$notice, '^cache-statusband: version (?<short>[0-9a-f]{7}) passed its checks\. To install it, run: (?<command>node .+), then re-review the hooks in /hooks if Codex asks\.$')
     if (-not $match.Success -or $match.Groups['short'].Value -ne $context.Second.Substring(0, 7)) { throw "The next session start did not show the notice for $($context.Second): $notice" }
     $context.Command = $match.Groups['command'].Value
-    if ($context.Command -notmatch ' --install --home ' -or $context.Command -match 'SkipCliLink|git -C|pull') { throw "The notice's command is not the expected one: $($context.Command)" }
+    if ($context.Command -notmatch " --install --revision $($context.Second) --home " -or $context.Command -match 'SkipCliLink|git -C|pull') { throw "The notice's command is not the expected one: $($context.Command)" }
     return $context
   }
   # Runs the notice's command. The launcher fetches upstream from its pinned URL, so the test points that URL
@@ -1429,7 +1429,7 @@ exit /b 0
   if (Test-Path -LiteralPath (Join-Path (Get-InstalledPlugin $moved) "UPDATED.txt")) { throw "A refused install still changed the installed plugin" }
   if ((Get-UpdateJson $moved.Home).installed -ne $moved.World.First) { throw "A refused install changed update.json" }
 
-  # The notice's exact command (Codex home with a space and an apostrophe) installs the verified commit, even
+  # The notice's exact command (Codex home with a space, an apostrophe and a typographic one) installs the verified commit, even
   # though upstream main moved on after the check.
   $journey = Start-Journey "journey-installs"
   $newer = Add-UpstreamCommit $journey.World "newer-than-the-check.txt"

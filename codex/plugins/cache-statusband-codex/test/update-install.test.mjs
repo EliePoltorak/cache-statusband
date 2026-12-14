@@ -52,13 +52,16 @@ async function world(t, { cliLink = true } = {}) {
   git(work, "push", up, "main");
   await mkdir(join(home, "cache-statusband-codex"), { recursive: true });
   const paths = codexPaths(home);
+  let named = pending;
   const setup = async ({ pendingInstall = pending, installed = first, state = true } = {}) => {
+    named = pendingInstall ?? pending;
     await writeFile(paths.config, JSON.stringify({ version: 1, clone, installed: first, cliLink }));
     if (state) await writeFile(paths.state, JSON.stringify({ version: 1, installed, lastCheck: 1, verified: pendingInstall, pendingInstall, result: "update available" }));
   };
   await setup();
-  const install = (extra = {}) => new Promise((resolve) => {
-    execFile(process.execPath, [script, "--install", "--home", home], { env: { ...env, ...extra } }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
+  // The notice's command names the pending commit; a null revision leaves --revision out.
+  const install = (extra = {}, revision = named) => new Promise((resolve) => {
+    execFile(process.execPath, [script, "--install", ...(revision ? ["--revision", revision] : []), "--home", home], { env: { ...env, ...extra } }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
   });
   return { root, up, work, clone, home, git, env, first, pending, tip, commit, setup, install, record: () => readFile(env.CSB_RECORD, "utf8").then(JSON.parse, () => null), head: () => git(clone, "rev-parse", "HEAD") };
 }
@@ -117,6 +120,8 @@ const refusals = [
   ["the clone has local changes", async (w) => { await writeFile(join(w.clone, "stray.txt"), "mine"); }, /local changes/],
   ["the clone is not on main", async (w) => { w.git(w.clone, "checkout", "-b", "other"); }, /not on branch main/],
   ["the clone's own config defines a filter driver", async (w) => { w.git(w.clone, "config", "--local", "filter.x.smudge", "cat"); }, /filter driver/],
+  ["--revision is missing", async () => {}, /--revision/, null],
+  ["--revision names another commit than the pending one", async () => {}, /no longer the pending one; start Codex again for a fresh notice/, "a".repeat(40)],
   ["the clone has diverged", async (w) => { w.git(w.clone, "commit", "--allow-empty", "-m", "mine"); }, /diverged/],
   ["an ignored file would be overwritten", async (w) => {
     await appendFile(join(w.clone, ".git", "info", "exclude"), "pending.txt\n");
@@ -126,12 +131,12 @@ const refusals = [
   ["the check was made for another install", async (w) => { await w.setup({ installed: "c".repeat(40) }); }, /no verified update is waiting/],
   ["update.json is missing", async (w) => { await rm(codexPaths(w.home).config); }, /no usable update\.json/],
 ];
-for (const [name, arrange, message] of refusals) {
+for (const [name, arrange, message, revision] of refusals) {
   test(`--install refuses when ${name}: one line, exit 1, clone unchanged, installer never started`, needsPwsh, async (t) => {
     const w = await world(t);
     await arrange(w);
     const before = w.head();
-    const result = await w.install();
+    const result = await w.install({}, ...(revision === undefined ? [] : [revision]));
     assert.equal(result.code, 1);
     assert.match(result.stderr, message);
     assert.match(result.stderr, /Nothing was changed\.\n$/);
@@ -142,13 +147,28 @@ for (const [name, arrange, message] of refusals) {
   });
 }
 
+test("--install when Grok already moved the clone past the pending commit says so, makes the next start recheck, and changes nothing else", needsPwsh, async (t) => {
+  const w = await world(t);
+  w.git(w.clone, "fetch", "origin", "main");
+  w.git(w.clone, "merge", "--ff-only", w.tip);
+  const result = await w.install();
+  assert.equal(result.code, 1);
+  assert.equal(result.stderr, `cache-statusband: the checkout is already at a newer commit (${w.tip.slice(0, 7)}); the next Codex start will offer it. Nothing was changed.\n`);
+  assert.equal(w.head(), w.tip);
+  assert.equal(await w.record(), null, "the installer was never started");
+  const state = JSON.parse(await readFile(codexPaths(w.home).state, "utf8"));
+  assert.equal(state.lastCheck, 0);
+  assert.equal(state.pendingInstall, w.pending, "the rest of the state is kept");
+  assert.equal(existsSync(`${codexPaths(w.home).state}.lock`), false, "the lock is released");
+});
+
 test("--install refuses before touching the clone when pwsh cannot be found on an absolute PATH entry", async (t) => {
   const w = await world(t);
   const empty = await mkdtemp(join(tmpdir(), "csb-no-pwsh-"));
   t.after(() => rm(empty, { recursive: true, force: true }));
   let asked = 0;
   let said = "";
-  const code = await runInstall({ home: w.home, env: { PATH: `${empty}${delimiter}relative${delimiter}.` }, runGit: () => { asked += 1; return { ok: false, out: "", err: "" }; }, stderr: { write: (text) => { said += text; } } });
+  const code = await runInstall({ home: w.home, revision: w.pending, env: { PATH: `${empty}${delimiter}relative${delimiter}.` }, runGit: () => { asked += 1; return { ok: false, out: "", err: "" }; }, stderr: { write: (text) => { said += text; } } });
   assert.equal(code, 1);
   assert.match(said, /pwsh.*not found.*Nothing was changed\./);
   assert.equal(asked, 0);

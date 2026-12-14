@@ -134,14 +134,21 @@ test("compare: a network error is no update", async () => {
   assert.equal(await codexUpdateAvailable(INSTALLED, TIP, fetchImpl), false);
 });
 
-test("the notice is the approved text, with paths as PowerShell single-quoted literals", () => {
+test("the notice names the commit and quotes its paths as PowerShell single-quoted literals", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const script = fileURLToPath(new URL("../src/update.mjs", import.meta.url));
   assert.equal(
     noticeText({ sha, codexHome: "C:\\Users\\a b\\it's\\.codex" }),
-    `cache-statusband: version 0123456 passed its checks. To install it, run: node '${script.replaceAll("'", "''")}' --install --home 'C:\\Users\\a b\\it''s\\.codex', then re-review the hooks in /hooks if Codex asks.`,
+    `cache-statusband: version 0123456 passed its checks. To install it, run: node '${script.replaceAll("'", "''")}' --install --revision ${sha} --home 'C:\\Users\\a b\\it''s\\.codex', then re-review the hooks in /hooks if Codex asks.`,
   );
   assert.ok(script.endsWith(`${process.platform === "win32" ? "\\" : "/"}src${process.platform === "win32" ? "\\" : "/"}update.mjs`), script);
+});
+
+test("the notice doubles every character PowerShell reads as a single quote (U+2018 U+2019 U+201A U+201B and ')", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const home = "C:\\a\u2018b\u2019c\u201Ad\u201Be'f";
+  const doubled = "C:\\a\u2018\u2018b\u2019\u2019c\u201A\u201Ad\u201B\u201Be''f";
+  assert.ok(noticeText({ sha, codexHome: home }).endsWith(`--home '${doubled}', then re-review the hooks in /hooks if Codex asks.`));
 });
 
 // ---- runUpdate: the throttle, the lock and what is recorded (Codex mode: no git at all) ----
