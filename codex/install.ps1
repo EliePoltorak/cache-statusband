@@ -4,7 +4,10 @@ param(
   [string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) ".codex" }),
   [string]$SeatFile,
   [switch]$SkipCliLink,
-  [switch]$KeepExistingFooter
+  [switch]$KeepExistingFooter,
+  # The commit this install must be of: the update notice names it, and the installer refuses
+  # (before any change) when the checkout is not clean at exactly that commit.
+  [string]$ExpectRevision
 )
 
 $ErrorActionPreference = "Stop"
@@ -527,6 +530,43 @@ if (-not (Test-Path -LiteralPath $pluginRoot -PathType Container)) {
   throw "Plugin folder not found: $pluginRoot"
 }
 
+# The repository this installer sits in is the folder above codex\. git is run by its full path (never a
+# bare name, which Windows would first look for in the current folder), with the same guard as the other tools.
+$cloneRoot = Split-Path -Parent $repositoryRoot
+$gitCommand = Get-Command git -All -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq "Application" } | Select-Object -First 1 -ExpandProperty Source
+function Invoke-Git([string[]]$Arguments) {
+  $previousNoCurrentFolder = $env:NoDefaultCurrentDirectoryInExePath
+  try {
+    $env:NoDefaultCurrentDirectoryInExePath = "1"
+    $output = & $gitCommand -C $cloneRoot @Arguments 2>$null
+    return [pscustomobject]@{ Exit = $LASTEXITCODE; Output = (@($output) -join "`n").Trim() }
+  } finally {
+    $env:NoDefaultCurrentDirectoryInExePath = $previousNoCurrentFolder
+  }
+}
+# Head is the commit of a clean git checkout whose top folder is $cloneRoot; otherwise Head is $null and
+# Problem says why not (a copied codex folder, a clone with changes, or a repository above this one).
+function Get-CheckoutState {
+  $notClean = { param([string]$Why) [pscustomobject]@{ Head = $null; Problem = $Why } }
+  if (-not $gitCommand) { return (& $notClean "git was not found on PATH") }
+  $top = Invoke-Git @("rev-parse", "--show-toplevel")
+  if ($top.Exit -ne 0 -or -not $top.Output) { return (& $notClean "this is not a git checkout") }
+  $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  if (-not [IO.Path]::GetFullPath($top.Output).TrimEnd('\', '/').Equals([IO.Path]::GetFullPath($cloneRoot).TrimEnd('\', '/'), $comparison)) { return (& $notClean "the git checkout around it is not the top folder of this repository") }
+  $head = Invoke-Git @("rev-parse", "HEAD")
+  $status = Invoke-Git @("status", "--porcelain")
+  if ($head.Exit -ne 0 -or $head.Output -notmatch '^[0-9a-f]{40}$' -or $status.Exit -ne 0) { return (& $notClean "git could not report this checkout's commit or state") }
+  if ($status.Output) { return (& $notClean "the checkout has uncommitted changes") }
+  return [pscustomobject]@{ Head = $head.Output; Problem = $null }
+}
+
+if ($PSBoundParameters.ContainsKey("ExpectRevision")) {
+  if ($ExpectRevision -notmatch '^[0-9a-fA-F]{40}$') { throw "-ExpectRevision needs a full 40-character commit id, not '$ExpectRevision'. Nothing was changed." }
+  $checkout = Get-CheckoutState
+  if ($checkout.Problem) { throw "-ExpectRevision $ExpectRevision was given, but $($checkout.Problem), so nothing was changed. Update the checkout (git pull --ff-only), then run the command again." }
+  if ($checkout.Head -ne $ExpectRevision.ToLowerInvariant()) { throw "-ExpectRevision $ExpectRevision was given, but this checkout is at $($checkout.Head), so nothing was changed. The checkout moved since the update was checked; wait for the next notice." }
+}
+
 # Validate and resolve -SeatFile first: a bad value must fail before Codex's config is
 # touched or the plugin is registered, not after.
 $expandedSeatFile = $null
@@ -769,6 +809,25 @@ if ($KeepExistingFooter) {
   Write-Host "Configured the native Codex CLI status footer. Run /statusline to customize it."
 }
 Write-Host "The resume hook also runs in the Codex desktop app. Restart Codex to load the plugin."
+
+# update.json tells the SessionStart hook which checkout this install came from, so that it can offer
+# a verified newer commit. It is written only for a clean git checkout at the repository's top folder,
+# and removed otherwise (a stale one would name a commit that is no longer installed). Either way the
+# install itself has succeeded.
+$updatePath = Join-Path (Join-Path $CodexHome "cache-statusband-codex") "update.json"
+try {
+  $checkout = Get-CheckoutState
+  if ($checkout.Problem) {
+    if (Test-Path -LiteralPath $updatePath) { Remove-Item -LiteralPath (Resolve-ReplaceTarget $updatePath "update.json") -Force }
+    Write-Host "Update notices are off for this install: $($checkout.Problem)."
+  } else {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $updatePath) | Out-Null
+    $updateText = (@{ version = 1; clone = $cloneRoot; installed = $checkout.Head; cliLink = (-not $SkipCliLink) } | ConvertTo-Json) + "`n"
+    Write-FileBytesAtomically $updatePath "update.json" ([Text.UTF8Encoding]::new($false).GetBytes($updateText))
+  }
+} catch {
+  Write-Warning "Could not update $updatePath ($($_.Exception.Message)); update notices may be wrong until the next install."
+}
 
 # The terminal command link comes last and is not part of the install proper: it cannot undo
 # anything above, and every failure in it is reported as only the link step failing.
