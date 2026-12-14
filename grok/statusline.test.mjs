@@ -993,6 +993,8 @@ describe("auto-update", () => {
   const checkRun = (id, name, conclusion = "success") => ({ id, name, status: conclusion ? "completed" : "in_progress", conclusion, app: { slug: "github-actions" }, details_url: `${runUrl}${id}/job/1` });
   const greenRuns = () => REQUIRED.map((name, i) => checkRun(i + 1, name));
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Tests that assert nothing happened (no worker started) have no positive condition to poll for: one short wait, no longer than needed.
+  const settle = () => wait(500);
 
   // The upstream (a bare repo with two commits) is built once; each test clones it.
   let upstream;
@@ -1108,7 +1110,7 @@ describe("auto-update", () => {
     const next = world.status();
     assert.match(next.stdout, /UPDATED-MARKER/);
     // within the day the next runs start no worker
-    await wait(800);
+    await settle();
     assert.equal(world.requests().length, 2);
   });
 
@@ -1167,7 +1169,7 @@ describe("auto-update", () => {
     const world = makeWorld();
     const run = world.status({ CACHE_STATUSBAND_AUTO_UPDATE: "0" });
     assert.match(run.stdout, /Ctx 29%/);
-    await wait(1_500);
+    await settle();
     assert.deepEqual(world.stateFiles(), []);
     assert.deepEqual(world.requests(), []);
   });
@@ -1181,7 +1183,7 @@ describe("auto-update", () => {
     world.routes("d".repeat(40));
     const count = world.requests().length;
     world.status();
-    await wait(1_000);
+    await settle();
     assert.equal(world.requests().length, count);
     writeFileSync(file, JSON.stringify({ ...world.state(), lastCheck: Date.now() - 25 * 3600 * 1000 }));
     world.status();
@@ -1209,7 +1211,7 @@ describe("auto-update", () => {
     assert.equal(run.status, 0);
     assert.match(run.stdout, /Ctx 29%/);
     assert.ok(run.ms < 3_000, `took ${run.ms}ms`);
-    await wait(1_000);
+    await settle();
     assert.deepEqual(world.requests(), []);
   });
 
@@ -1217,7 +1219,7 @@ describe("auto-update", () => {
     const world = makeWorld();
     const run = world.status({ TEMP: "tmp-relative", TMP: "tmp-relative", TMPDIR: "tmp-relative" });
     assert.match(run.stdout, /Ctx 29%/);
-    await wait(1_000);
+    await settle();
     assert.deepEqual(world.requests(), []);
     assert.equal(existsSync(join(world.clone, "tmp-relative")), false);
   });

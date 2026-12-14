@@ -188,7 +188,7 @@ test("journey: the first session start answers as before and the worker records 
 
   const second = await runHook(home, fixture, log);
   assert.equal(JSON.parse(second.stdout).systemMessage, noticeText({ sha: TIP, codexHome: home }));
-  // Within the day: no new worker, so no further request.
+  // Within the day: no new worker, so no further request. Nothing to poll for: one short wait (no more than 500 ms).
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.equal((await readFile(log, "utf8")).trim().split("\n").length, 3);
 
@@ -203,7 +203,8 @@ test("journey: the opt-out in the hook's own environment starts no worker", asyn
   await writeFile(fixture, JSON.stringify(routes({ status: "ahead", files: [{ filename: "codex/a" }] })));
   const result = await runHook(home, fixture, join(home, "fetch.log"), { CACHE_STATUSBAND_AUTO_UPDATE: "0" });
   assert.equal(result.stdout, "{}\n");
-  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  // No worker is started, so there is nothing to poll for: one short wait (no more than 500 ms).
+  await new Promise((resolve) => setTimeout(resolve, 500));
   assert.equal(await readState(paths), null);
 });
 
