@@ -1321,6 +1321,27 @@ exit /b 0
     if ([IO.File]::ReadAllText($linkedTarget) -ne "keep me") { throw "Removing a symbolic-link update.json changed or deleted its target" }
   }
 
+  # A clean install over an update.json that is a symbolic link replaces the link with a regular file; the
+  # link's target is left alone (the write must not follow it).
+  $cleanLinkHome = Join-Path $testHome "clean-linked-home"
+  New-Item -ItemType Directory -Path (Join-Path $cleanLinkHome "cache-statusband-codex") | Out-Null
+  $cleanLinkTarget = Join-Path $testHome "clean-linked-target.json"
+  [IO.File]::WriteAllText($cleanLinkTarget, "keep me too")
+  $cleanLinkPath = Join-Path $cleanLinkHome "cache-statusband-codex\update.json"
+  $cleanLinkMade = $true
+  try {
+    New-Item -ItemType SymbolicLink -Path $cleanLinkPath -Target $cleanLinkTarget -ErrorAction Stop | Out-Null
+  } catch {
+    $cleanLinkMade = $false
+    Write-Host "SKIPPED the clean-install update.json symbolic-link test: a symbolic link cannot be created here ($($_.Exception.Message))"
+  }
+  if ($cleanLinkMade) {
+    & $uw.Installer -CodexHome $cleanLinkHome -SkipCliLink 3>$null | Out-Null
+    if ([IO.File]::ReadAllText($cleanLinkTarget) -ne "keep me too") { throw "A clean install wrote through a symbolic-link update.json into its target" }
+    if ($null -ne (Get-Item -LiteralPath $cleanLinkPath -Force).LinkType) { throw "A clean install left update.json a link" }
+    if ((Get-UpdateJson $cleanLinkHome).installed -ne $uw.First) { throw "A clean install over a symbolic-link update.json did not write the new content" }
+  }
+
   # The journey, through the real hook and the real installer: the hook starts the worker, which records a
   # verified newer commit (the API is answered by the fetch preload); the next session start shows the notice;
   # the notice's exact command (a launcher that fast-forwards the clone to that commit, then runs its installer)

@@ -823,6 +823,9 @@ try {
     Write-Host "Update notices are off for this install: $($checkout.Problem)."
   } else {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $updatePath) | Out-Null
+    # Write-FileBytesAtomically writes through a link (right for the user's config files); this file is ours, so a link is replaced, never followed.
+    $existing = Get-Item -LiteralPath $updatePath -Force -ErrorAction SilentlyContinue
+    if ($existing -and $existing.LinkType) { Remove-Item -LiteralPath $updatePath -Force }
     $updateText = (@{ version = 1; clone = $cloneRoot; installed = $checkout.Head; cliLink = (-not $SkipCliLink) } | ConvertTo-Json) + "`n"
     Write-FileBytesAtomically $updatePath "update.json" ([Text.UTF8Encoding]::new($false).GetBytes($updateText))
   }
