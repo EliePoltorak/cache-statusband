@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -209,10 +210,12 @@ test("journey: the opt-out in the hook's own environment starts no worker", asyn
 });
 
 test("journey: an API that never answers cannot delay the hook, and the worker alone is left waiting", async (t) => {
-  const { home } = await world(t);
+  const { home, paths } = await world(t);
   const fixture = join(home, "routes.json");
   await writeFile(fixture, JSON.stringify({ [`${API}/commits/main`]: { body: { sha: TIP }, delayMs: 3_000 } }));
   const result = await runHook(home, fixture, join(home, "fetch.log"));
   assert.equal(result.stdout, "{}\n");
   assert.ok(result.ms < 12_000, `the hook took ${result.ms}ms`);
+  // No worker may outlive the test (it would hold files in the folder that is removed next): wait for its result and for it to let go of its lock.
+  await waitFor(async () => { const s = await readState(paths); return s?.result && s.result !== "started" && !existsSync(`${paths.state}.lock`); }, "the worker to finish");
 });
