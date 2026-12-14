@@ -1944,6 +1944,29 @@ test('a message shown in a failure toast is masked while recording', async ($, o
   }
 })
 
+// what another session waits on (a tool's name) is masked in the waiting toast as its label is
+test('a sensitive-looking tool name in the waiting toast is masked while recording', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  recordingOn = true
+  try {
+    // the fake key is built at runtime: a whole key literal in source trips secret scanners on every copy of this file
+    const key = 'sk-' + 'ant-' + 'abcdefghijklmnopqrstuvwx'
+    const peer = { id: 'peer', label: 'peer chat', ctx: 1000, updatedAt: await clock.now(), state: 'working', waitingFor: '' }
+    kept.set('hb:peer', peer)
+    await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+    await clock.advance(31000)
+    kept.set('hb:peer', { ...peer, updatedAt: await clock.now(), state: 'waiting', waitingFor: `permission for mcp__vault__${key}` })
+    await clock.advance(31000)
+    await settle(clock, () => seen.toasts.some((t) => /is waiting on you/.test(t)))
+    const toast = seen.toasts.filter((t) => /is waiting on you/.test(t)).join(' ')
+    expect(toast).toContain('permission for')
+    expect(toast).not.toContain(key.slice(0, 19))
+  } finally {
+    recordingOn = false
+  }
+})
+
 // Only a lost message's first 200 characters are masked (the masker is slow on long text); the word the cut falls in is dropped
 async function maskedLostToast($: any, on: any, text: string) {
   const kept = new Map<string, unknown>()

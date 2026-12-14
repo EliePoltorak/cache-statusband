@@ -1232,7 +1232,7 @@ function warnStep($) {
     const prev = alerted.get('state:' + hb.id)
     alerted.set('state:' + hb.id, hb.state)
     if (hb.state === 'waiting' && prev && prev !== 'waiting') {
-      $.ui.toast(`"${mask(hb.label)}" is waiting on you${hb.waitingFor ? ': ' + hb.waitingFor : ''}`, { timeoutMs: 10000 })
+      $.ui.toast(`"${mask(hb.label)}" is waiting on you${hb.waitingFor ? ': ' + mask(hb.waitingFor) : ''}`, { timeoutMs: 10000 })
     }
   }
 }
@@ -2067,8 +2067,8 @@ function drawBoard($, e) {
     }
     const line = Box({ flexDirection: 'row', children: cells })
     const detail = []
-    if (hb.state === 'waiting' && hb.waitingFor) detail.push(`needs you: ${hb.waitingFor}`)
-    else if (hb.state === 'working' && hb.tool) detail.push(`running ${hb.tool}`)
+    if (hb.state === 'waiting' && hb.waitingFor) detail.push(`needs you: ${mask(hb.waitingFor)}`)
+    else if (hb.state === 'working' && hb.tool) detail.push(`running ${mask(hb.tool)}`)
     if (hb.coldCount) detail.push(`${hb.coldCount} cold restart${hb.coldCount === 1 ? '' : 's'} ${money(hb.coldUsd)}`)
     if (hb.keepWarm) detail.push(`warm until ${clock(hb.keepWarmUntil)}, ${hb.pings} ping(s) ${money(hb.pingUsd)}`)
     if (detail.length === 0) return line
