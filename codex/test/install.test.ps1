@@ -1323,8 +1323,9 @@ exit /b 0
 
   # The journey, through the real hook and the real installer: the hook starts the worker, which records a
   # verified newer commit (the API is answered by the fetch preload); the next session start shows the notice;
-  # the notice's exact command installs that commit; the next start shows no notice. A clone that moved after the
-  # check is refused by the same command.
+  # the notice's exact command (a launcher that fast-forwards the clone to that commit, then runs its installer)
+  # installs it; the next start shows no notice. A clone that diverged after the check is refused by the same
+  # command, and upstream moving on after the check does not change which commit is installed.
   $api = "https://api.github.com/repos/EliePoltorak/cache-statusband"
   $preload = ([uri](Join-Path $root "plugins\cache-statusband-codex\fixtures\fetch-preload.mjs")).AbsoluteUri
   function Get-InstalledPlugin($Context) {
@@ -1376,28 +1377,44 @@ exit /b 0
     }
     if (-not $recorded -or $recorded.pendingInstall -ne $context.Second) { throw "The worker did not record the verified commit as pending: $($recorded | ConvertTo-Json -Compress)" }
     $notice = (Invoke-JourneyHook $context | ConvertFrom-Json).systemMessage
-    $match = [regex]::Match([string]$notice, '^cache-statusband: version (?<short>[0-9a-f]{7}) passed its checks\. To install it: (?<command>.+), then re-review the hooks in /hooks if Codex asks\.$')
+    $match = [regex]::Match([string]$notice, '^cache-statusband: version (?<short>[0-9a-f]{7}) passed its checks\. To install it, run: (?<command>node .+), then re-review the hooks in /hooks if Codex asks\.$')
     if (-not $match.Success -or $match.Groups['short'].Value -ne $context.Second.Substring(0, 7)) { throw "The next session start did not show the notice for $($context.Second): $notice" }
     $context.Command = $match.Groups['command'].Value
-    if ($context.Command -notmatch "-ExpectRevision $($context.Second) " -or $context.Command -notmatch "-SkipCliLink$") { throw "The notice's command is not the expected one: $($context.Command)" }
+    if ($context.Command -notmatch ' --install --home ' -or $context.Command -match 'SkipCliLink|git -C|pull') { throw "The notice's command is not the expected one: $($context.Command)" }
     return $context
   }
+  # Runs the notice's command. The launcher fetches upstream from its pinned URL, so the test points that URL
+  # at the world's local bare repo (insteadOf in a temp GIT_CONFIG_GLOBAL): nothing reaches the network.
+  function Invoke-NoticeCommand($Context) {
+    $gitConfig = Join-Path $Context.World.Root "launcher-gitconfig"
+    [IO.File]::WriteAllText($gitConfig, "[url `"$(([uri]$Context.World.Bare).AbsoluteUri)`"]`n`tinsteadOf = https://github.com/EliePoltorak/cache-statusband.git`n", [Text.UTF8Encoding]::new($false))
+    $saved = [Environment]::GetEnvironmentVariable("GIT_CONFIG_GLOBAL")
+    [Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $gitConfig)
+    try {
+      return (& pwsh -NoProfile -Command $Context.Command *>&1 | Out-String)
+    } finally {
+      [Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $saved)
+    }
+  }
 
-  # A clone that moved after the check: the same command is refused, and nothing is installed or changed.
+  # A clone that diverged after the check: the same command is refused, and nothing is installed or changed.
   $moved = Start-Journey "journey-moved"
-  $third = Add-UpstreamCommit $moved.World "moved.txt"
-  $movedOutput = (& pwsh -NoProfile -Command $moved.Command *>&1 | Out-String)
-  # (the error text is wrapped for the terminal: fold its whitespace and bars before matching)
-  $movedFlat = $movedOutput -replace '[\s|]+', ' '
-  if ($LASTEXITCODE -eq 0 -or $movedFlat -notmatch "checkout is at $third") { throw "A clone that moved after the check was not refused: $movedOutput" }
+  Invoke-TestGit $moved.World.Clone @("commit", "--allow-empty", "-m", "mine") | Out-Null
+  $localHead = Invoke-TestGit $moved.World.Clone @("rev-parse", "HEAD")
+  $movedOutput = Invoke-NoticeCommand $moved
+  $movedExit = $LASTEXITCODE
+  if ($movedExit -eq 0 -or $movedOutput -notmatch "diverged" -or $movedOutput -notmatch "Nothing was changed") { throw "A clone that diverged after the check was not refused: $movedOutput" }
+  if ((Invoke-TestGit $moved.World.Clone @("rev-parse", "HEAD")) -ne $localHead) { throw "A refused launcher moved the clone" }
   if (Test-Path -LiteralPath (Join-Path (Get-InstalledPlugin $moved) "UPDATED.txt")) { throw "A refused install still changed the installed plugin" }
   if ((Get-UpdateJson $moved.Home).installed -ne $moved.World.First) { throw "A refused install changed update.json" }
 
-  # The notice's exact command (clone path with a space and an apostrophe) installs that commit.
+  # The notice's exact command (Codex home with a space and an apostrophe) installs the verified commit, even
+  # though upstream main moved on after the check.
   $journey = Start-Journey "journey-installs"
-  $installOutput = (& pwsh -NoProfile -Command $journey.Command *>&1 | Out-String)
+  $newer = Add-UpstreamCommit $journey.World "newer-than-the-check.txt"
+  $installOutput = Invoke-NoticeCommand $journey
   if ($LASTEXITCODE -ne 0) { throw "The notice's command failed: $installOutput" }
-  if ((Invoke-TestGit $journey.World.Clone @("rev-parse", "HEAD")) -ne $journey.Second) { throw "The notice's command did not move the clone to the verified commit" }
+  if ((Invoke-TestGit $journey.World.Clone @("rev-parse", "HEAD")) -ne $journey.Second -or $journey.Second -eq $newer) { throw "The notice's command did not move the clone to exactly the verified commit" }
   if ((Get-UpdateJson $journey.Home).installed -ne $journey.Second) { throw "The notice's command did not record the installed commit" }
   $sourcePlugin = Join-Path $journey.World.Clone "codex\plugins\cache-statusband-codex"
   $installedPlugin = Get-InstalledPlugin $journey
