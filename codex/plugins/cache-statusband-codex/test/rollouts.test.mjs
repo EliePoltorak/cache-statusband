@@ -12,6 +12,9 @@ import { handleStop } from "../hooks/stop.mjs";
 import { parseRollout, projectName, scanSessions } from "../src/rollouts.mjs";
 import { getSessionIdentity, loadSessionState, saveSessionState } from "../src/session-state.mjs";
 
+// A hook process started below may run in the real Codex home: it must never start the update worker there.
+process.env.CACHE_STATUSBAND_AUTO_UPDATE = "0";
+
 const FIXTURE = [
   { timestamp: "2026-10-29T12:00:00.000Z", type: "session_meta", payload: { id: "session-1", timestamp: "2026-10-29T12:00:00.000Z", cwd: "/workspace/example", source: "cli", context_window: 200000 } },
   { timestamp: "2026-10-29T12:01:00.000Z", type: "turn_context", payload: { cwd: "/workspace/example", model: "gpt-test-sol", effort: "high" } },

@@ -1,0 +1,282 @@
+#!/usr/bin/env node
+// The auto-update worker, started detached by the Codex SessionStart hook (--port codex) and by the
+// Grok status line (--port grok). It never delays either: it runs at the lowest priority with a
+// 5-minute deadline, and when anything is unsure it does nothing.
+//
+// The Codex side runs NO git: a hook Codex trusts never acts on a checkout the user controls. It
+// only learns from GitHub's API that a newer commit passed its checks, and records it so the hook
+// can show a notice whose command makes the installer refuse any other commit.
+// The Grok side runs from the clone itself (anything the clone's git config could launch, the clone
+// already launches), so it fast-forwards that clone.
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+import { constants as osConstants, setPriority, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { renameWithRetry } from "./atomic.mjs";
+import { acquireLock } from "./lock.mjs";
+import { hasControl } from "./sanitize.mjs";
+
+// Hard-coded: there is no environment or setting that points the updater at another place.
+export const API = "https://api.github.com/repos/EliePoltorak/cache-statusband";
+const UPSTREAM_GIT = "https://github.com/EliePoltorak/cache-statusband.git";
+export const REPO_RUNS = "https://github.com/EliePoltorak/cache-statusband/actions/runs/";
+// The branch-protection checks. Naming them here makes an old installed worker refuse a tip that
+// lacks one, and any check added later is enforced because every github-actions run must pass.
+export const REQUIRED_CHECKS = ["Claude plugin tests", "Codex and Grok on ubuntu-latest", "Codex and Grok on windows-latest"];
+export const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const DEADLINE_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 30_000;
+// Longer than the deadline, so a lock is only reclaimed from a worker that is already gone.
+const LOCK_STALE_MS = DEADLINE_MS + 60_000;
+const SHA = /^[0-9a-f]{40}$/;
+
+export function codexPaths(home) {
+  const folder = join(home, "cache-statusband-codex");
+  return { config: join(folder, "update.json"), state: join(folder, "update-state.json") };
+}
+
+// When a check is due (the hook and the worker share this; the Grok status line keeps its own copy of
+// the same rule). A state dated in the future (the clock went back) does not hold the throttle.
+export function checkDue(state, now = Date.now()) {
+  const last = state?.lastCheck;
+  return !(typeof last === "number" && Number.isFinite(last) && last <= now && now - last < CHECK_INTERVAL_MS);
+}
+
+export async function readState(path) {
+  try {
+    const state = JSON.parse(await readFile(path, "utf8"));
+    return state && typeof state === "object" && !Array.isArray(state) ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+// update.json as install.ps1 writes it; anything else means no check and no notice.
+export async function readCodexConfig(home) {
+  try {
+    const config = JSON.parse(await readFile(codexPaths(home).config, "utf8"));
+    if (config?.version !== 1 || typeof config.clone !== "string" || !absolute(config.clone) || hasControl(config.clone)
+      || typeof config.installed !== "string" || !SHA.test(config.installed) || typeof config.cliLink !== "boolean") return null;
+    return { clone: config.clone, installed: config.installed, cliLink: config.cliLink };
+  } catch {
+    return null;
+  }
+}
+
+// A drive or share path (never relative to the current folder or drive), or a rooted path off Windows.
+function absolute(path) {
+  return /^([a-zA-Z]:[\\/]|[\\/]{2}[^\\/])/.test(path) || (process.platform !== "win32" && path.startsWith("/"));
+}
+
+// One PowerShell single-quoted literal: nothing inside it is expanded, and ' is doubled.
+const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
+
+// The notice (owner approval pending on this wording: keep it in this one function so it can be swapped).
+export function noticeText({ sha, clone, codexHome, cliLink }) {
+  return `cache-statusband: version ${sha.slice(0, 7)} passed its checks. To install it: git -C ${quote(clone)} pull --ff-only; pwsh -NoProfile -File ${quote(`${clone}\\codex\\install.ps1`)} -KeepExistingFooter -ExpectRevision ${sha} -CodexHome ${quote(codexHome)}${cliLink ? "" : " -SkipCliLink"}, then re-review the hooks in /hooks if Codex asks.`;
+}
+
+async function getJson(fetchImpl, url) {
+  const response = await fetchImpl(url, {
+    headers: { accept: "application/vnd.github+json", "user-agent": "cache-statusband-update", "x-github-api-version": "2022-11-28" },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+// Why a tip's check runs do not clear it, or null when they do. Only runs of this repo's own
+// GitHub Actions count, either way: a run from another app or repo can neither block nor stand in.
+function checksProblem(runs) {
+  const latest = new Map();
+  for (const run of runs) {
+    if (run?.app?.slug !== "github-actions" || typeof run.name !== "string" || typeof run.details_url !== "string" || !run.details_url.startsWith(REPO_RUNS)) continue;
+    const seen = latest.get(run.name);
+    if (!seen || Number(run.id) > Number(seen.id)) latest.set(run.name, run);
+  }
+  for (const name of REQUIRED_CHECKS) if (!latest.has(name)) return `required check "${name}" is missing`;
+  for (const [name, run] of latest) {
+    if (run.status !== "completed" || run.conclusion !== "success") return `check "${name}" has not passed (${run.status === "completed" ? run.conclusion : run.status})`;
+  }
+  return null;
+}
+
+// { sha } when upstream main's head passed every check. Otherwise { reason, unsure }: unsure is set
+// when the API could not be read, so what was known before is kept; a tip that is red or still
+// running is a definite no (never an older commit: it waits for the next daily check).
+export async function verifiedTip(fetchImpl = fetch) {
+  let sha;
+  let body;
+  try {
+    sha = (await getJson(fetchImpl, `${API}/commits/main`))?.sha;
+    if (typeof sha !== "string" || !SHA.test(sha)) return { reason: "the API did not report a commit id for main", unsure: true };
+    body = await getJson(fetchImpl, `${API}/commits/${sha}/check-runs?per_page=100`);
+  } catch (error) {
+    return { reason: `could not read upstream: ${error?.message ?? error}`, unsure: true };
+  }
+  if (!Array.isArray(body?.check_runs)) return { reason: "the API's check list has an unexpected shape", unsure: true };
+  // shortcut: more than 100 runs on one commit is not paged through; it is treated as unsure.
+  if (body.total_count > body.check_runs.length) return { reason: "the commit has more check runs than one page holds", unsure: true };
+  const problem = checksProblem(body.check_runs);
+  return problem ? { reason: problem, unsure: false } : { sha };
+}
+
+// Codex only: the installed commit is behind the verified one and the change touches codex/.
+// shortcut: GitHub lists at most 300 files of a comparison; a change under codex/ only beyond them is missed, so no notice.
+export async function codexUpdateAvailable(installed, sha, fetchImpl = fetch) {
+  try {
+    const body = await getJson(fetchImpl, `${API}/compare/${installed}...${sha}`);
+    return body?.status === "ahead" && Array.isArray(body.files) && body.files.some((file) => typeof file?.filename === "string" && file.filename.startsWith("codex/"));
+  } catch {
+    return false;
+  }
+}
+
+async function writeState(path, state) {
+  const temporary = `${path}.${process.pid}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(state)}\n`, { encoding: "utf8", mode: 0o600 });
+    await renameWithRetry(temporary, path);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
+}
+
+export async function runUpdate({ port, home, statePath, clone, now = Date.now(), fetchImpl = fetch, runGit, env = process.env } = {}) {
+  const deadlineAt = Date.now() + DEADLINE_MS;
+  let config = null;
+  if (port === "codex") {
+    config = home ? await readCodexConfig(home) : null;
+    if (!config) return null;
+    statePath = codexPaths(home).state;
+  } else if (!(port === "grok" && statePath && clone)) {
+    return null;
+  }
+  let lock;
+  try {
+    lock = await acquireLock(`${statePath}.lock`, { staleMs: LOCK_STALE_MS });
+  } catch {
+    return null;
+  }
+  if (!lock) return null;
+  try {
+    // Re-read under the lock: a worker that was started on a stale reading stops here.
+    const previous = await readState(statePath);
+    if (!checkDue(previous, now)) return null;
+    const base = { version: 1, ...(config ? { installed: config.installed } : {}) };
+    const sameInstall = !config || previous?.installed === config.installed;
+    const known = { verified: sameInstall ? previous?.verified ?? null : null, pendingInstall: sameInstall ? previous?.pendingInstall ?? null : null };
+    // The day's check is recorded before any network step, so a worker that dies still counts.
+    await writeState(statePath, { ...base, lastCheck: now, ...known, result: "started" });
+    const tip = await verifiedTip(fetchImpl);
+    let outcome;
+    if (!tip.sha) {
+      outcome = { ...(tip.unsure ? known : { verified: null, pendingInstall: null }), result: tip.reason };
+    } else if (config) {
+      const pending = tip.sha !== config.installed && await codexUpdateAvailable(config.installed, tip.sha, fetchImpl);
+      outcome = { verified: tip.sha, pendingInstall: pending ? tip.sha : null, result: pending ? "update available" : "no update" };
+    } else {
+      const git = runGit ?? gitRunner(clone, env, deadlineAt);
+      try {
+        outcome = { verified: tip.sha, result: fastForward({ clone, sha: tip.sha, git, env }) };
+      } finally {
+        git.cleanup?.();
+      }
+    }
+    const final = { ...base, lastCheck: now, ...outcome };
+    await writeState(statePath, final);
+    return final;
+  } finally {
+    await lock.release();
+  }
+}
+
+// ---- Grok: fast-forward the clone to the verified commit ----
+
+// git by its full path from the absolute PATH entries only: a bare "git" would be looked up in the
+// current folder first on Windows, and the status line runs in the open repository.
+function findGit(env) {
+  const windows = process.platform === "win32";
+  const key = Object.keys(env).find((name) => name.toLowerCase() === "path");
+  for (const raw of String(key ? env[key] : "").split(delimiter)) {
+    const folder = raw.trim().replace(/^"|"$/g, "").trim();
+    if (!folder || !absolute(folder)) continue;
+    const candidate = join(folder, windows ? "git.exe" : "git");
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+function gitRunner(clone, env, deadlineAt) {
+  const exe = findGit(env);
+  // An empty folder as the hooks path: no hook of the clone runs, whatever it holds.
+  const noHooks = mkdtempSync(join(tmpdir(), "csb-no-hooks-"));
+  const childEnv = { ...env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", NoDefaultCurrentDirectoryInExePath: "1" };
+  const run = (args) => {
+    if (!exe) return { ok: false, out: "", err: "git was not found on PATH" };
+    const left = deadlineAt - Date.now();
+    if (left <= 0) return { ok: false, out: "", err: "out of time" };
+    const result = spawnSync(exe, ["-c", "core.askPass=", "-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false", ...args], {
+      cwd: clone, env: childEnv, encoding: "utf8", shell: false, windowsHide: true, timeout: Math.min(left, 120_000), maxBuffer: 1 << 20,
+    });
+    return { ok: result.status === 0, out: String(result.stdout ?? "").trim(), err: String(result.stderr || result.error?.message || "").trim().split(/\r?\n/)[0] };
+  };
+  run.cleanup = () => rmSync(noHooks, { recursive: true, force: true });
+  return run;
+}
+
+function sameFolder(a, b) {
+  try {
+    const [x, y] = [realpathSync(a), realpathSync(b)];
+    return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+  } catch {
+    return false;
+  }
+}
+
+// What happened, as one line. Applies only a fast-forward of a clean clone on main, and only to
+// the commit the API vouched for: a commit id is the hash of its content, so a rewritten URL or a
+// mirror cannot hand over different code under that id.
+function fastForward({ clone, sha, git }) {
+  const top = git(["rev-parse", "--show-toplevel"]);
+  if (!top.ok || !sameFolder(top.out, clone)) return "the clone is not the top folder of a git checkout";
+  const ref = `refs/cache-statusband/update-${randomBytes(8).toString("hex")}`;
+  const fetched = git(["fetch", "--no-tags", "--no-write-fetch-head", UPSTREAM_GIT, `+refs/heads/main:${ref}`]);
+  if (!fetched.ok) return `could not fetch upstream main: ${fetched.err}`;
+  const got = git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  git(["update-ref", "-d", ref]);
+  if (!got.ok || got.out !== sha) return "the fetched commit differs from the sha the API reported (sha mismatch)";
+  const branch = git(["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (!branch.ok || branch.out !== "main") return "the clone is not on branch main";
+  const status = git(["status", "--porcelain"]);
+  if (!status.ok || status.out) return "the clone has local changes (not clean)";
+  const head = git(["rev-parse", "HEAD"]);
+  if (head.ok && head.out === sha) return "up to date";
+  if (!git(["merge-base", "--is-ancestor", "HEAD", sha]).ok) return "the clone is not an ancestor of the verified commit (it has diverged)";
+  // --no-overwrite-ignore: git refuses rather than replace an ignored file of the user's.
+  const merged = git(["merge", "--ff-only", "--no-overwrite-ignore", sha]);
+  if (!merged.ok) return `git refused the fast-forward: ${merged.err}`;
+  return git(["rev-parse", "HEAD"]).out === sha ? "updated" : "the clone did not end up at the verified commit";
+}
+
+async function main() {
+  const args = new Map();
+  for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i], process.argv[i + 1]);
+  try {
+    setPriority(osConstants.priority.PRIORITY_LOW);
+  } catch {}
+  // A fetch that hangs must not outlive the deadline; unref'd, so it never holds a finished worker open.
+  setTimeout(() => process.exit(1), DEADLINE_MS).unref();
+  try {
+    await runUpdate({ port: args.get("--port"), home: args.get("--home"), statePath: args.get("--state"), clone: args.get("--clone") });
+  } catch {}
+  process.exit(0);
+}
+
+const entry = () => { try { return pathToFileURL(realpathSync(process.argv[1])).href; } catch { return null; } };
+if (process.argv[1] && import.meta.url === entry()) await main();
