@@ -70,6 +70,10 @@ test("the opt-out CACHE_STATUSBAND_AUTO_UPDATE=0 stops the spawn (and any other 
     process.env.CACHE_STATUSBAND_AUTO_UPDATE = "0";
     await start(home, { updateSpawner: (options) => spawned.push(options) });
     assert.equal(spawned.length, 0);
+    // opted out means no notice either, even for a check made earlier
+    await writeFile(codexPaths(home).state, JSON.stringify({ version: 1, installed: INSTALLED, lastCheck: 10 * CHECK_INTERVAL_MS, verified: TIP, pendingInstall: TIP, result: "update available" }));
+    assert.deepEqual(await start(home, { updateSpawner: (options) => spawned.push(options) }), {});
+    await rm(codexPaths(home).state);
     process.env.CACHE_STATUSBAND_AUTO_UPDATE = "1";
     await start(home, { updateSpawner: (options) => spawned.push(options) });
     assert.equal(spawned.length, 1);
