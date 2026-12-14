@@ -14,7 +14,7 @@ import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { constants as osConstants, setPriority, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { renameWithRetry } from "./atomic.mjs";
 import { acquireLock } from "./lock.mjs";
 import { hasControl } from "./sanitize.mjs";
@@ -74,9 +74,17 @@ function absolute(path) {
 // One PowerShell single-quoted literal: nothing inside it is expanded, and ' is doubled.
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
+// The commit the last daily check vouched for, when it is for this very install and is not the one
+// installed already; otherwise null. The notice and --install both go by this one rule.
+export function pendingInstall(config, state) {
+  const pending = state?.installed === config.installed ? state.pendingInstall : null;
+  return typeof pending === "string" && SHA.test(pending) && pending !== config.installed ? pending : null;
+}
+
 // The notice (owner approval pending on this wording: keep it in this one function so it can be swapped).
-export function noticeText({ sha, clone, codexHome, cliLink }) {
-  return `cache-statusband: version ${sha.slice(0, 7)} passed its checks. To install it: git -C ${quote(clone)} pull --ff-only; pwsh -NoProfile -File ${quote(`${clone}\\codex\\install.ps1`)} -KeepExistingFooter -ExpectRevision ${sha} -CodexHome ${quote(codexHome)}${cliLink ? "" : " -SkipCliLink"}, then re-review the hooks in /hooks if Codex asks.`;
+// The command is this very script, as installed beside the hook that shows the notice.
+export function noticeText({ sha, codexHome }) {
+  return `cache-statusband: version ${sha.slice(0, 7)} passed its checks. To install it, run: node ${quote(fileURLToPath(import.meta.url))} --install --home ${quote(codexHome)}, then re-review the hooks in /hooks if Codex asks.`;
 }
 
 async function getJson(fetchImpl, url) {
@@ -199,15 +207,15 @@ export async function runUpdate({ port, home, statePath, clone, now = Date.now()
 
 // ---- Grok: fast-forward the clone to the verified commit ----
 
-// git by its full path from the absolute PATH entries only: a bare "git" would be looked up in the
-// current folder first on Windows, and the status line runs in the open repository.
-function findGit(env) {
+// A program by its full path from the absolute PATH entries only: a bare name would be looked up in
+// the current folder first on Windows, and the status line runs in the open repository.
+function findExe(env, name) {
   const windows = process.platform === "win32";
   const key = Object.keys(env).find((name) => name.toLowerCase() === "path");
   for (const raw of String(key ? env[key] : "").split(delimiter)) {
     const folder = raw.trim().replace(/^"|"$/g, "").trim();
     if (!folder || !absolute(folder)) continue;
-    const candidate = join(folder, windows ? "git.exe" : "git");
+    const candidate = join(folder, windows ? `${name}.exe` : name);
     try {
       if (statSync(candidate).isFile()) return candidate;
     } catch {}
@@ -216,7 +224,7 @@ function findGit(env) {
 }
 
 function gitRunner(clone, env, deadlineAt) {
-  const exe = findGit(env);
+  const exe = findExe(env, "git");
   // An empty folder as the hooks path: no hook of the clone runs, whatever it holds.
   const noHooks = mkdtempSync(join(tmpdir(), "csb-no-hooks-"));
   const childEnv = { ...env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", NoDefaultCurrentDirectoryInExePath: "1" };
@@ -242,18 +250,18 @@ function sameFolder(a, b) {
   }
 }
 
-// What happened, as one line. Applies only a fast-forward of a clean clone on main, and only to
-// the commit the API vouched for: a commit id is the hash of its content, so a rewritten URL or a
-// mirror cannot hand over different code under that id.
-function fastForward({ clone, sha, git }) {
-  const top = git(["rev-parse", "--show-toplevel"]);
-  if (!top.ok || !sameFolder(top.out, clone)) return "the clone is not the top folder of a git checkout";
+const notTop = "the clone is not the top folder of a git checkout";
+
+// Fetches upstream main into a private ref; the caller deletes the ref. Returns the ref or { error }.
+function fetchMain(git) {
   const ref = `refs/cache-statusband/update-${randomBytes(8).toString("hex")}`;
   const fetched = git(["fetch", "--no-tags", "--no-write-fetch-head", UPSTREAM_GIT, `+refs/heads/main:${ref}`]);
-  if (!fetched.ok) return `could not fetch upstream main: ${fetched.err}`;
-  const got = git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-  git(["update-ref", "-d", ref]);
-  if (!got.ok || got.out !== sha) return "the fetched commit differs from the sha the API reported (sha mismatch)";
+  return fetched.ok ? { ref } : { error: `could not fetch upstream main: ${fetched.err}` };
+}
+
+// What happened, as one line: "updated" or "up to date", or why not. Applies only a fast-forward of
+// a clean clone on main, only to `sha`, and requires HEAD to end up exactly there.
+function applyFastForward(git, sha) {
   const branch = git(["symbolic-ref", "--short", "-q", "HEAD"]);
   if (!branch.ok || branch.out !== "main") return "the clone is not on branch main";
   const status = git(["status", "--porcelain"]);
@@ -267,7 +275,59 @@ function fastForward({ clone, sha, git }) {
   return git(["rev-parse", "HEAD"]).out === sha ? "updated" : "the clone did not end up at the verified commit";
 }
 
+// Grok: only to the commit the API vouched for. A commit id is the hash of its content, so a
+// rewritten URL or a mirror cannot hand over different code under that id.
+function fastForward({ clone, sha, git }) {
+  const top = git(["rev-parse", "--show-toplevel"]);
+  if (!top.ok || !sameFolder(top.out, clone)) return notTop;
+  const fetched = fetchMain(git);
+  if (fetched.error) return fetched.error;
+  const got = git(["rev-parse", "--verify", "--quiet", `${fetched.ref}^{commit}`]);
+  git(["update-ref", "-d", fetched.ref]);
+  if (!got.ok || got.out !== sha) return "the fetched commit differs from the sha the API reported (sha mismatch)";
+  return applyFastForward(git, sha);
+}
+
+// ---- Codex: the user-invoked install launcher (node <plugin>/src/update.mjs --install --home <home>) ----
+
+// Brings the clone named in update.json to exactly the commit the last check vouched for, then runs
+// that checkout's installer. A refusal prints one line, changes nothing and returns 1; otherwise the
+// installer's own exit code is returned.
+export async function runInstall({ home, env = process.env, runGit, stderr = process.stderr } = {}) {
+  const refuse = (why) => { stderr.write(`cache-statusband: ${why}. Nothing was changed.\n`); return 1; };
+  const config = home ? await readCodexConfig(home) : null;
+  if (!config) return refuse("this install has no usable update.json (it was not installed from a clean git checkout)");
+  const sha = pendingInstall(config, await readState(codexPaths(home).state));
+  if (!sha) return refuse("no verified update is waiting for this install");
+  // Found before anything is touched, so that a missing PowerShell leaves the clone as it was.
+  const pwsh = findExe(env, "pwsh");
+  if (!pwsh) return refuse("PowerShell (pwsh) was not found on PATH");
+  const git = runGit ?? gitRunner(config.clone, env, Date.now() + DEADLINE_MS);
+  try {
+    const top = git(["rev-parse", "--show-toplevel"]);
+    if (!top.ok || !sameFolder(top.out, config.clone)) return refuse(notTop);
+    const fetched = fetchMain(git);
+    if (fetched.error) return refuse(fetched.error);
+    // The pending commit must be in upstream main's own history: that is what the checks vouched for.
+    const inMain = git(["merge-base", "--is-ancestor", sha, fetched.ref]).ok;
+    git(["update-ref", "-d", fetched.ref]);
+    if (!inMain) return refuse(`commit ${sha.slice(0, 7)} is not in upstream main's history`);
+    const result = applyFastForward(git, sha);
+    if (result !== "updated" && result !== "up to date") return refuse(result);
+  } finally {
+    git.cleanup?.();
+  }
+  const args = ["-NoProfile", "-File", join(config.clone, "codex", "install.ps1"), "-KeepExistingFooter", "-ExpectRevision", sha, "-CodexHome", home];
+  if (!config.cliLink) args.push("-SkipCliLink");
+  const installer = spawnSync(pwsh, args, { stdio: "inherit", shell: false, env: { ...env, NoDefaultCurrentDirectoryInExePath: "1" } });
+  return installer.status ?? 1;
+}
+
 async function main() {
+  if (process.argv.includes("--install")) {
+    const at = process.argv.indexOf("--home");
+    process.exit(await runInstall({ home: at > 1 ? process.argv[at + 1] : undefined }));
+  }
   const args = new Map();
   for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i], process.argv[i + 1]);
   try {

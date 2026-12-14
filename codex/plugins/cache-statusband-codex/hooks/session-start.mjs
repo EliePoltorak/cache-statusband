@@ -8,7 +8,7 @@ import { defaultCodexHome, parseRollout } from "../src/rollouts.mjs";
 import { resumeMessage } from "../src/resume.mjs";
 import { getSessionIdentity, loadSessionState, mergeSavedContext } from "../src/session-state.mjs";
 import { usagePresentation } from "../src/settings.mjs";
-import { checkDue, codexPaths, noticeText, readCodexConfig, readState } from "../src/update.mjs";
+import { checkDue, codexPaths, noticeText, pendingInstall, readCodexConfig, readState } from "../src/update.mjs";
 import { captureUsageIdentity, disposeAllAppServers, getUsageSnapshot } from "../src/usage.mjs";
 
 // hooks.json gives SessionStart 15s; stay inside it so what is already built is emitted.
@@ -46,9 +46,8 @@ async function updateStep(home, now, spawnWorker) {
   const state = await readState(codexPaths(home).state);
   if (checkDue(state, now)) await spawnWorker({ home });
   // The check must have been made for this very install, and an install of the commit it names needs no notice.
-  const pending = state?.installed === config.installed ? state.pendingInstall : null;
-  if (typeof pending !== "string" || !/^[0-9a-f]{40}$/.test(pending) || pending === config.installed) return null;
-  return noticeText({ sha: pending, clone: config.clone, codexHome: home, cliLink: config.cliLink });
+  const pending = pendingInstall(config, state);
+  return pending ? noticeText({ sha: pending, codexHome: home }) : null;
 }
 
 export async function handleSessionStart(input, {

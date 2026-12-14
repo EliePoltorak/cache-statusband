@@ -101,14 +101,15 @@ test("a pending install adds the notice to the existing message, after it", asyn
     usageGetter: async () => ({ availableCount: null }),
     updateSpawner: () => assert.fail("fresh state must not spawn"),
   });
-  const notice = noticeText({ sha: TIP, clone: CLONE, codexHome: home, cliLink: true });
+  const notice = noticeText({ sha: TIP, codexHome: home });
   assert.equal(out.systemMessage, `Account: p@example.invalid. ${notice}`);
 });
 
-test("the notice carries -SkipCliLink only when update.json says cliLink is false", async (t) => {
+test("the notice no longer names the clone or -SkipCliLink: --install takes both from update.json", async (t) => {
   const { home } = await world(t, { config: { cliLink: false }, state: pending });
   const out = await start(home, { updateSpawner: () => {} });
-  assert.match(out.systemMessage, / -CodexHome '[^']*(?:''[^']*)*' -SkipCliLink, then re-review the hooks/);
+  assert.equal(out.systemMessage, noticeText({ sha: TIP, codexHome: home }));
+  assert.doesNotMatch(out.systemMessage, /SkipCliLink|git -C|pull/);
 });
 
 test("no notice when the pending commit is the one installed, or the check was for another install, or nothing is pending", async (t) => {
@@ -186,7 +187,7 @@ test("journey: the first session start answers as before and the worker records 
   assert.deepEqual(asked, [`${API}/commits/main`, `${API}/commits/${TIP}/check-runs?per_page=100`, `${API}/compare/${INSTALLED}...${TIP}`]);
 
   const second = await runHook(home, fixture, log);
-  assert.equal(JSON.parse(second.stdout).systemMessage, noticeText({ sha: TIP, clone: CLONE, codexHome: home, cliLink: true }));
+  assert.equal(JSON.parse(second.stdout).systemMessage, noticeText({ sha: TIP, codexHome: home }));
   // Within the day: no new worker, so no further request.
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.equal((await readFile(log, "utf8")).trim().split("\n").length, 3);

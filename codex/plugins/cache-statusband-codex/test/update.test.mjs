@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   API,
   CHECK_INTERVAL_MS,
@@ -135,11 +136,12 @@ test("compare: a network error is no update", async () => {
 
 test("the notice is the approved text, with paths as PowerShell single-quoted literals", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
+  const script = fileURLToPath(new URL("../src/update.mjs", import.meta.url));
   assert.equal(
-    noticeText({ sha, clone: "C:\\Dev\\it's a clone", codexHome: "C:\\Users\\a b\\.codex", cliLink: true }),
-    "cache-statusband: version 0123456 passed its checks. To install it: git -C 'C:\\Dev\\it''s a clone' pull --ff-only; pwsh -NoProfile -File 'C:\\Dev\\it''s a clone\\codex\\install.ps1' -KeepExistingFooter -ExpectRevision 0123456789abcdef0123456789abcdef01234567 -CodexHome 'C:\\Users\\a b\\.codex', then re-review the hooks in /hooks if Codex asks.",
+    noticeText({ sha, codexHome: "C:\\Users\\a b\\it's\\.codex" }),
+    `cache-statusband: version 0123456 passed its checks. To install it, run: node '${script.replaceAll("'", "''")}' --install --home 'C:\\Users\\a b\\it''s\\.codex', then re-review the hooks in /hooks if Codex asks.`,
   );
-  assert.match(noticeText({ sha, clone: "C:\\x", codexHome: "C:\\h", cliLink: false }), /-CodexHome 'C:\\h' -SkipCliLink, then re-review/);
+  assert.ok(script.endsWith(`${process.platform === "win32" ? "\\" : "/"}src${process.platform === "win32" ? "\\" : "/"}update.mjs`), script);
 });
 
 // ---- runUpdate: the throttle, the lock and what is recorded (Codex mode: no git at all) ----

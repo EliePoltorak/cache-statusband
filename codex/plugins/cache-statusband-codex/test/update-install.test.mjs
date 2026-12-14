@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { codexPaths, runInstall } from "../src/update.mjs";
+
+// `update.mjs --install` against a local bare repo standing in for upstream (reached through
+// url.<local>.insteadOf in a temp GIT_CONFIG_GLOBAL) and a stub codex/install.ps1 that records how it
+// was started. Nothing here reaches the real upstream, the network or a real Codex home.
+const script = fileURLToPath(new URL("../src/update.mjs", import.meta.url));
+const pwshOnPath = String(process.env.PATH ?? process.env.Path ?? "").split(delimiter).some((folder) => existsSync(join(folder, process.platform === "win32" ? "pwsh.exe" : "pwsh")));
+
+const stubInstaller = `$record = @{ args = @($args); head = (git -C $PSScriptRoot rev-parse HEAD) } | ConvertTo-Json -Compress
+Set-Content -LiteralPath $env:CSB_RECORD -Value $record
+exit ([int]$env:CSB_EXIT)
+`;
+
+async function world(t, { cliLink = true } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "csb-install-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "gitconfig");
+  const up = join(root, "up.git");
+  await writeFile(config, `[url "${pathToFileURL(up).href}"]\n\tinsteadOf = https://github.com/EliePoltorak/cache-statusband.git\n`);
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid", CSB_RECORD: join(root, "record.json"), CSB_EXIT: "0" };
+  const git = (cwd, ...args) => {
+    const run = spawnSync("git", args, { cwd, encoding: "utf8", env });
+    assert.equal(run.status, 0, `git ${args.join(" ")}: ${run.stderr}`);
+    return run.stdout.trim();
+  };
+  const work = join(root, "work");
+  const clone = join(root, "a clone");
+  const home = join(root, "codex home");
+  await mkdir(work);
+  git(root, "init", "--bare", "-b", "main", up);
+  git(work, "init", "-b", "main");
+  const commit = async (file, text) => {
+    await mkdir(dirname(join(work, file)), { recursive: true });
+    await writeFile(join(work, file), text);
+    git(work, "add", ".");
+    git(work, "commit", "-m", file);
+    return git(work, "rev-parse", "HEAD");
+  };
+  const first = await commit("codex/install.ps1", stubInstaller);
+  git(work, "push", up, "main");
+  git(root, "clone", up, clone);
+  const pending = await commit("pending.txt", "the commit that passed its checks");
+  const tip = await commit("newer.txt", "upstream main moved on after it");
+  git(work, "push", up, "main");
+  await mkdir(join(home, "cache-statusband-codex"), { recursive: true });
+  const paths = codexPaths(home);
+  const setup = async ({ pendingInstall = pending, installed = first, state = true } = {}) => {
+    await writeFile(paths.config, JSON.stringify({ version: 1, clone, installed: first, cliLink }));
+    if (state) await writeFile(paths.state, JSON.stringify({ version: 1, installed, lastCheck: 1, verified: pendingInstall, pendingInstall, result: "update available" }));
+  };
+  await setup();
+  const install = (extra = {}) => new Promise((resolve) => {
+    execFile(process.execPath, [script, "--install", "--home", home], { env: { ...env, ...extra } }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
+  });
+  return { root, up, work, clone, home, git, env, first, pending, tip, commit, setup, install, record: () => readFile(env.CSB_RECORD, "utf8").then(JSON.parse, () => null), head: () => git(clone, "rev-parse", "HEAD") };
+}
+
+const needsPwsh = { skip: pwshOnPath ? false : "pwsh is not on PATH here (the CI jobs have it)" };
+
+test("--install fast-forwards the clone to exactly the pending commit (not upstream's newer tip), then starts that checkout's installer with the right arguments", needsPwsh, async (t) => {
+  const w = await world(t);
+  const result = await w.install({ CSB_EXIT: "7" });
+  assert.equal(result.code, 7, "the installer's exit code is the command's");
+  assert.equal(w.head(), w.pending);
+  assert.notEqual(w.pending, w.tip);
+  const record = await w.record();
+  assert.equal(record.head, w.pending, "the installer started only after the clone was at the pending commit");
+  assert.deepEqual(record.args, ["-KeepExistingFooter", "-ExpectRevision", w.pending, "-CodexHome", w.home]);
+  assert.equal(w.git(w.clone, "for-each-ref", "refs/cache-statusband"), "", "the private ref is deleted");
+});
+
+test("--install passes -SkipCliLink when update.json says cliLink is false", needsPwsh, async (t) => {
+  const w = await world(t, { cliLink: false });
+  assert.equal((await w.install()).code, 0);
+  assert.deepEqual((await w.record()).args.slice(-3), ["-CodexHome", w.home, "-SkipCliLink"]);
+});
+
+test("--install when the clone is already at the pending commit just starts the installer", needsPwsh, async (t) => {
+  const w = await world(t);
+  w.git(w.clone, "fetch", "origin", "main");
+  w.git(w.clone, "merge", "--ff-only", w.pending);
+  assert.equal((await w.install()).code, 0);
+  assert.equal(w.head(), w.pending);
+  assert.equal((await w.record()).head, w.pending);
+});
+
+const refusals = [
+  ["the pending commit is not in upstream main's history", async (w) => {
+    w.git(w.work, "checkout", "-b", "side", w.first);
+    const side = await w.commit("side.txt", "only on another branch");
+    w.git(w.work, "push", w.up, "side");
+    await w.setup({ pendingInstall: side });
+  }, /upstream main's history/],
+  ["the clone has local changes", async (w) => { await writeFile(join(w.clone, "stray.txt"), "mine"); }, /local changes/],
+  ["the clone is not on main", async (w) => { w.git(w.clone, "checkout", "-b", "other"); }, /not on branch main/],
+  ["the clone has diverged", async (w) => { w.git(w.clone, "commit", "--allow-empty", "-m", "mine"); }, /diverged/],
+  ["an ignored file would be overwritten", async (w) => {
+    await appendFile(join(w.clone, ".git", "info", "exclude"), "pending.txt\n");
+    await writeFile(join(w.clone, "pending.txt"), "mine, ignored");
+  }, /refused the fast-forward/],
+  ["no update is pending", async (w) => { await w.setup({ pendingInstall: null }); }, /no verified update is waiting/],
+  ["the check was made for another install", async (w) => { await w.setup({ installed: "c".repeat(40) }); }, /no verified update is waiting/],
+  ["update.json is missing", async (w) => { await rm(codexPaths(w.home).config); }, /no usable update\.json/],
+];
+for (const [name, arrange, message] of refusals) {
+  test(`--install refuses when ${name}: one line, exit 1, clone unchanged, installer never started`, needsPwsh, async (t) => {
+    const w = await world(t);
+    await arrange(w);
+    const before = w.head();
+    const result = await w.install();
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, message);
+    assert.match(result.stderr, /Nothing was changed\.\n$/);
+    assert.equal(result.stderr.trim().split("\n").length, 1);
+    assert.equal(w.head(), before);
+    assert.equal(w.git(w.clone, "for-each-ref", "refs/cache-statusband"), "", "no private ref is left behind");
+    assert.equal(await w.record(), null, "the installer was never started");
+  });
+}
+
+test("--install refuses before touching the clone when pwsh cannot be found on an absolute PATH entry", async (t) => {
+  const w = await world(t);
+  const empty = await mkdtemp(join(tmpdir(), "csb-no-pwsh-"));
+  t.after(() => rm(empty, { recursive: true, force: true }));
+  let asked = 0;
+  let said = "";
+  const code = await runInstall({ home: w.home, env: { PATH: `${empty}${delimiter}relative${delimiter}.` }, runGit: () => { asked += 1; return { ok: false, out: "", err: "" }; }, stderr: { write: (text) => { said += text; } } });
+  assert.equal(code, 1);
+  assert.match(said, /pwsh.*not found.*Nothing was changed\./);
+  assert.equal(asked, 0);
+});
