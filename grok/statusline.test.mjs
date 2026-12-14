@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -993,40 +993,57 @@ describe("auto-update", () => {
   const greenRuns = () => REQUIRED.map((name, i) => checkRun(i + 1, name));
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  // The upstream (a bare repo with two commits) is built once; each test clones it.
+  let upstream;
+  function makeUpstream() {
+    const root = tempDir(join(tmpdir(), "csb-grok-upstream-"));
+    const up = join(root, "up.git");
+    const work = join(root, "work");
+    const config = join(root, "gitconfig");
+    writeFileSync(config, "[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n");
+    const git = (cwd, ...args) => {
+      const run = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
+      assert.equal(run.status, 0, `git ${args.join(" ")}: ${run.stderr}`);
+      return run.stdout.trim();
+    };
+    git(root, "init", "--bare", "up.git");
+    mkdirSync(join(work, "grok"), { recursive: true });
+    mkdirSync(join(work, "codex", "plugins"), { recursive: true });
+    cpSync(join(import.meta.dirname, "statusline.mjs"), join(work, "grok", "statusline.mjs"));
+    cpSync(join(pluginSrc, "src"), join(work, "codex", "plugins", "cache-statusband-codex", "src"), { recursive: true });
+    writeFileSync(join(work, "notes.txt"), "first\n");
+    git(work, "init");
+    git(work, "add", ".");
+    git(work, "commit", "-m", "one");
+    // The first commit is kept as the branch "base", where each test's clone starts.
+    git(work, "push", up, "HEAD:refs/heads/base");
+    // A second upstream commit: the status line of the new version prints a marker.
+    writeFileSync(join(work, "grok", "statusline.mjs"), `${readFileSync(join(work, "grok", "statusline.mjs"), "utf8")}\nprocess.stdout.write("UPDATED-MARKER\\n");\n`);
+    writeFileSync(join(work, "ignored.txt"), "upstream version\n");
+    git(work, "add", "grok/statusline.mjs", "ignored.txt");
+    git(work, "commit", "-m", "two");
+    git(work, "push", up, "main");
+    return { up, second: git(work, "rev-parse", "HEAD") };
+  }
+
   function makeWorld() {
+    upstream ??= makeUpstream();
     const root = tempDir(join(tmpdir(), "csb-grok-update-"));
-    const world = { root, tmp: join(root, "tmp"), up: join(root, "up.git"), work: join(root, "work"), clone: join(root, "clone"), fixture: join(root, "routes.json"), log: join(root, "fetch.log") };
+    const world = { root, second: upstream.second, tmp: join(root, "tmp"), clone: join(root, "clone"), fixture: join(root, "routes.json"), log: join(root, "fetch.log") };
     mkdirSync(world.tmp);
     world.config = join(root, "gitconfig");
     writeFileSync(world.config, [
       "[core]", "\tautocrlf = false", "[init]", "\tdefaultBranch = main", "[protocol \"file\"]", "\tallow = always",
-      `[url "${pathToFileURL(join(root, "up")).href}"]`, "\tinsteadOf = https://github.com/EliePoltorak/cache-statusband", "",
+      `[url "${pathToFileURL(upstream.up.replace(/\.git$/, "")).href}"]`, "\tinsteadOf = https://github.com/EliePoltorak/cache-statusband", "",
     ].join("\n"));
     world.git = (cwd, ...args) => {
       const run = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: world.config, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
       assert.equal(run.status, 0, `git ${args.join(" ")}: ${run.stderr}`);
       return run.stdout.trim();
     };
-    world.git(root, "init", "--bare", "up.git");
-    mkdirSync(join(world.work, "grok"), { recursive: true });
-    mkdirSync(join(world.work, "codex", "plugins"), { recursive: true });
-    cpSync(join(import.meta.dirname, "statusline.mjs"), join(world.work, "grok", "statusline.mjs"));
-    cpSync(join(pluginSrc, "src"), join(world.work, "codex", "plugins", "cache-statusband-codex", "src"), { recursive: true });
-    writeFileSync(join(world.work, ".gitignore"), "ignored.txt\n");
-    writeFileSync(join(world.work, "notes.txt"), "first\n");
-    world.git(world.work, "init");
-    world.git(world.work, "add", ".");
-    world.git(world.work, "commit", "-m", "one");
-    world.first = world.git(world.work, "rev-parse", "HEAD");
-    world.git(world.work, "push", world.up, "main");
-    world.git(root, "clone", world.up, "clone");
-    // A second upstream commit: the status line of the new version prints a marker.
-    writeFileSync(join(world.work, "grok", "statusline.mjs"), `${readFileSync(join(world.work, "grok", "statusline.mjs"), "utf8")}\nprocess.stdout.write("UPDATED-MARKER\\n");\n`);
-    writeFileSync(join(world.work, "ignored.txt"), "upstream version\n");
-    world.git(world.work, "add", "--force", "grok/statusline.mjs", "ignored.txt");
-    world.git(world.work, "commit", "-m", "two");
-    world.second = world.git(world.work, "rev-parse", "HEAD");
-    world.git(world.work, "push", world.up, "main");
+    // The clone starts at the first commit, one behind upstream main, on a branch named main.
+    world.git(root, "clone", "--branch", "base", upstream.up, "clone");
+    world.git(world.clone, "branch", "-m", "base", "main");
     world.routes = (sha = world.second, runs = greenRuns()) => writeFileSync(world.fixture, JSON.stringify({
       [`${API}/commits/main`]: { body: { sha } },
       [`${API}/commits/${sha}/check-runs?per_page=100`]: { body: { total_count: runs.length, check_runs: runs } },
@@ -1103,7 +1120,7 @@ describe("auto-update", () => {
     ["the clone has an untracked file", (w) => writeFileSync(join(w.clone, "new.txt"), "x\n"), /dirty|clean|changes/i],
     ["the clone has a commit upstream does not have", (w) => { writeFileSync(join(w.clone, "local.txt"), "x\n"); w.git(w.clone, "add", "local.txt"); w.git(w.clone, "commit", "-m", "local"); }, /ancestor|diverged|fast-forward/i],
     ["the clone is not on main", (w) => w.git(w.clone, "checkout", "-q", "-b", "other"), /branch/i],
-    ["an ignored file in the clone would be overwritten", (w) => writeFileSync(join(w.clone, "ignored.txt"), "mine\n"), /./],
+    ["an ignored file in the clone would be overwritten", (w) => { appendFileSync(join(w.clone, ".git", "info", "exclude"), "ignored.txt\n"); writeFileSync(join(w.clone, "ignored.txt"), "mine\n"); }, /refused/],
   ];
   for (const [title, arrange, reason] of refusals) {
     it(`refuses and changes nothing: ${title}`, async () => {
@@ -1119,7 +1136,7 @@ describe("auto-update", () => {
       assert.equal(world.head(), before);
       assert.equal(world.git(world.clone, "for-each-ref", "refs/cache-statusband"), "");
       if (title.includes("ignored")) assert.equal(readFileSync(join(world.clone, "ignored.txt"), "utf8"), "mine\n");
-      if (title.includes("tracked")) assert.equal(readFileSync(join(world.clone, "notes.txt"), "utf8"), "edited\n");
+      if (title.includes("changed tracked")) assert.equal(readFileSync(join(world.clone, "notes.txt"), "utf8"), "edited\n");
     });
   }
 
