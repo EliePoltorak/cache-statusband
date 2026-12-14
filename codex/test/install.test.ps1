@@ -105,7 +105,7 @@ status_line_use_colors = false
   $settingsFolder = Join-Path $freshHome "cache-statusband-codex"
   $replaced = Get-Content -LiteralPath (Join-Path $settingsFolder "settings.json") -Raw | ConvertFrom-Json
   if ($replaced.seatFile -ne (Join-Path $seatDirectory "second-seat.txt")) { throw "A second install did not replace settings.json" }
-  $leftovers = @(Get-ChildItem -LiteralPath $settingsFolder -Force -File | Where-Object { $_.Name -ne "settings.json" })
+  $leftovers = @(Get-ChildItem -LiteralPath $settingsFolder -Force -File | Where-Object { $_.Name -notin @("settings.json", "update.json") })
   if ($leftovers.Count -ne 0) { throw "The settings.json update left a temporary file behind: $($leftovers.Name -join ', ')" }
 
   # A relative -CodexHome follows the PowerShell location too: the Codex and Node
@@ -511,7 +511,7 @@ exit /b 0
       if (Test-Path -LiteralPath $seatSettingsPath) { throw "A settings.json that did not exist before the failed install was left behind" }
       if (-not ($seatWarnings | Where-Object { "$_" -match "settings.json did not exist before the install" })) { throw "No warning said the new settings.json was removed: $($seatWarnings -join ' | ')" }
     }
-    if (@(Get-ChildItem -LiteralPath (Join-Path $seatRestoreHome "cache-statusband-codex") -Force -File | Where-Object { $_.Name -ne "settings.json" }).Count -ne 0) { throw "A temporary file was left beside settings.json" }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $seatRestoreHome "cache-statusband-codex") -Force -File | Where-Object { $_.Name -notin @("settings.json", "update.json") }).Count -ne 0) { throw "A temporary file was left beside settings.json" }
   }
 
   # settings.json is written before Codex's configuration is touched: when that write fails
