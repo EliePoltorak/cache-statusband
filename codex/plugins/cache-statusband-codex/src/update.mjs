@@ -243,7 +243,7 @@ function gitRunner(clone, env, deadlineAt) {
 
 function sameFolder(a, b) {
   try {
-    const [x, y] = [realpathSync(a), realpathSync(b)];
+    const [x, y] = [realpathSync.native(a), realpathSync.native(b)];
     return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
   } catch {
     return false;
