@@ -17,6 +17,9 @@ permissions:
   contents: read
 
 jobs:
+  # FROZEN CONTRACT: the job names below (and the matrix.os labels in `ports`) are the check names that every
+  # installed auto-updater requires (REQUIRED_CHECKS in codex/plugins/cache-statusband-codex/src/update.mjs).
+  # Renaming a job or changing a matrix label strands every installed updater: it would never see a passing tip.
   test:
     name: Claude plugin tests
     runs-on: ubuntu-latest

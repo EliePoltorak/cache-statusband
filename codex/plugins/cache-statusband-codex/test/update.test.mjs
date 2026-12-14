@@ -310,3 +310,18 @@ test("the state is staged under a random exclusive name: a file or link at the o
   assert.ok((await readdir(join(world.home, "cache-statusband-codex"))).includes(`update-state.json.${process.pid}.tmp`));
   assert.deepEqual((await readdir(join(world.home, "cache-statusband-codex"))).filter((name) => name.endsWith(".tmp") && name !== `update-state.json.${process.pid}.tmp`), []);
 });
+
+test("every REQUIRED_CHECKS name is produced by a job name in .github/workflows/test.yml", async () => {
+  const yml = await readFile(fileURLToPath(new URL("../../../../.github/workflows/test.yml", import.meta.url)), "utf8");
+  const produced = [];
+  for (const job of yml.split(/^  (?=\w[\w-]*:\s*$)/m).slice(1)) {
+    const name = /^    name:\s*(.+?)\s*$/m.exec(job)?.[1];
+    if (!name) continue;
+    // Only the simple `os: [a, b]` matrix this workflow uses; a new axis fails the test rather than slipping by.
+    const values = /^        os:\s*\[(.+)\]\s*$/m.exec(job)?.[1].split(",").map((value) => value.trim());
+    if (name.includes("${{ matrix.os }}")) produced.push(...values.map((value) => name.replace("${{ matrix.os }}", value)));
+    else produced.push(name);
+  }
+  for (const required of REQUIRED_CHECKS) assert.ok(produced.includes(required), `${required} is not produced by any job (have: ${produced.join("; ")})`);
+});
+
