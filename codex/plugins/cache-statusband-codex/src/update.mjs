@@ -135,13 +135,16 @@ export async function codexUpdateAvailable(installed, sha, fetchImpl = fetch) {
   }
 }
 
+// A random name made exclusively (never a predictable one, never through a link) in the same folder, then renamed.
 async function writeState(path, state) {
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+  let created = false;
   try {
-    await writeFile(temporary, `${JSON.stringify(state)}\n`, { encoding: "utf8", mode: 0o600 });
+    await writeFile(temporary, `${JSON.stringify(state)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    created = true;
     await renameWithRetry(temporary, path);
   } finally {
-    await unlink(temporary).catch(() => {});
+    if (created) await unlink(temporary).catch(() => {});
   }
 }
 

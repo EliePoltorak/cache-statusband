@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -280,4 +280,24 @@ test("the Codex side runs no git: its path never asks for a git runner", async (
   await runUpdate({ port: "codex", home: world.home, fetchImpl, now: 1, runGit: () => { asked += 1; throw new Error("no git on the Codex side"); } });
   assert.equal(asked, 0);
   assert.equal((await world.read()).pendingInstall, TIP);
+});
+
+test("the state is staged under a random exclusive name: a file or link at the old predictable name is left alone", async (t) => {
+  const world = await codexWorld(t);
+  const target = join(world.home, "victim.txt");
+  await writeFile(target, "keep me");
+  const old = `${world.paths.state}.${process.pid}.tmp`;
+  try {
+    await symlink(target, old);
+  } catch (error) {
+    // symlinks need a privilege some Windows shells lack; a plain file at the same name still proves the point
+    t.diagnostic(`symlink not created (${error.code}); using a plain file`);
+    await writeFile(old, "planted");
+  }
+  const { fetchImpl } = fakeApi(goodRoutes());
+  await runUpdate({ port: "codex", home: world.home, fetchImpl, now: 1_000_000 });
+  assert.equal((await world.read()).pendingInstall, TIP);
+  assert.equal(await readFile(target, "utf8"), "keep me");
+  assert.ok((await readdir(join(world.home, "cache-statusband-codex"))).includes(`update-state.json.${process.pid}.tmp`));
+  assert.deepEqual((await readdir(join(world.home, "cache-statusband-codex"))).filter((name) => name.endsWith(".tmp") && name !== `update-state.json.${process.pid}.tmp`), []);
 });
