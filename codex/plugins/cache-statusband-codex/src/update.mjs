@@ -10,14 +10,15 @@
 // already launches), so it fast-forwards that clone.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { constants as osConstants, setPriority, tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { renameWithRetry } from "./atomic.mjs";
 import { acquireLock } from "./lock.mjs";
 import { hasControl } from "./sanitize.mjs";
+import { findOnPath } from "./usage.mjs";
 
 // Hard-coded: there is no environment or setting that points the updater at another place.
 export const API = "https://api.github.com/repos/EliePoltorak/cache-statusband";
@@ -208,24 +209,12 @@ export async function runUpdate({ port, home, statePath, clone, now = Date.now()
 
 // ---- Grok: fast-forward the clone to the verified commit ----
 
-// A program by its full path from the absolute PATH entries only: a bare name would be looked up in
-// the current folder first on Windows, and the status line runs in the open repository.
-function findExe(env, name) {
-  const windows = process.platform === "win32";
-  const key = Object.keys(env).find((name) => name.toLowerCase() === "path");
-  for (const raw of String(key ? env[key] : "").split(delimiter)) {
-    const folder = raw.trim().replace(/^"|"$/g, "").trim();
-    if (!folder || !absolute(folder)) continue;
-    const candidate = join(folder, windows ? `${name}.exe` : name);
-    try {
-      if (statSync(candidate).isFile()) return candidate;
-    } catch {}
-  }
-  return null;
-}
+// git and pwsh are looked up by the shared PATH finder: full-path entries only (a bare name would be
+// looked up in the current folder first on Windows, and the status line runs in the open repository).
+const EXE_ENDING = process.platform === "win32" ? [".exe"] : [""];
 
-function gitRunner(clone, env, deadlineAt) {
-  const exe = findExe(env, "git");
+function gitRunner(clone, env, deadlineAt, files) {
+  const exe = findOnPath(env, "git", EXE_ENDING, files);
   // An empty folder as the hooks path (no hook of the clone runs, whatever it holds) and an empty
   // attributes file standing in for the user's global one (so only the clone's own attributes can name a filter).
   const scratch = mkdtempSync(join(tmpdir(), "csb-git-"));
@@ -351,7 +340,7 @@ async function recheckNextStart(home) {
 // Brings the clone named in update.json to exactly the commit the last check vouched for, then runs
 // that checkout's installer. A refusal prints one line, changes nothing and returns 1; otherwise the
 // installer's own exit code is returned.
-export async function runInstall({ home, revision, env = process.env, runGit, stderr = process.stderr } = {}) {
+export async function runInstall({ home, revision, env = process.env, runGit, stderr = process.stderr, files } = {}) {
   const refuse = (why) => { stderr.write(`cache-statusband: ${why}. Nothing was changed.\n`); return 1; };
   const config = home ? await readCodexConfig(home) : null;
   if (!config) return refuse("this install has no usable update.json (it was not installed from a clean git checkout)");
@@ -360,9 +349,9 @@ export async function runInstall({ home, revision, env = process.env, runGit, st
   if (!sha) return refuse("no verified update is waiting for this install");
   if (revision !== sha) return refuse("the update this notice named is no longer the pending one; start Codex again for a fresh notice");
   // Found before anything is touched, so that a missing PowerShell leaves the clone as it was.
-  const pwsh = findExe(env, "pwsh");
+  const pwsh = findOnPath(env, "pwsh", EXE_ENDING, files);
   if (!pwsh) return refuse("PowerShell (pwsh) was not found on PATH");
-  const git = runGit ?? gitRunner(config.clone, env, Date.now() + DEADLINE_MS);
+  const git = runGit ?? gitRunner(config.clone, env, Date.now() + DEADLINE_MS, files);
   try {
     const top = git(["rev-parse", "--show-toplevel"]);
     if (!top.ok || !sameFolder(top.out, config.clone)) return refuse(notTop);

@@ -293,7 +293,7 @@ export function resolveCodexLaunch(env = process.env, platform = process.platfor
   // A CODEX_BIN with no folder in it ("codex.exe", "codex") is a name to look up on PATH, the way
   // it always was, but only in full-path PATH entries: never the current folder.
   if (target && windows && !/[\\/:]/.test(target)) {
-    const found = findOnWindowsPath(env, target);
+    const found = findOnPath(env, target);
     if (!found) {
       const error = new Error(`CODEX_BIN names ${target}, which was not found on PATH. Set CODEX_BIN to its full path.`);
       error.code = "ENOENT";
@@ -306,7 +306,7 @@ export function resolveCodexLaunch(env = process.env, platform = process.platfor
     // it is refused, as the same forms are as PATH entries.
     throw new Error(`CODEX_BIN is ${target}, which is not a full path, so it would be found relative to the current folder. Set CODEX_BIN to a full path, or to just the program name to look it up on PATH.`);
   }
-  if (!target && windows) target = findOnWindowsPath(env);
+  if (!target && windows) target = findOnPath(env);
   if (!target && windows) {
     const error = new Error("Codex was not found on PATH. Install Codex or set CODEX_BIN to codex.exe.");
     error.code = "ENOENT";
@@ -376,10 +376,12 @@ function absoluteOrNull(value) {
 // cmd.exe, so look past it for a usable candidate; only when nothing else exists is the
 // unsafe one returned, so that resolveCodexLaunch can explain why it was refused.
 // name: "codex" (any of .exe, .cmd, .bat) by default, or a CODEX_BIN name, with or without its own extension.
-function findOnWindowsPath(env, name = "codex") {
+// extensions: the endings to try for a name with none of its own ([""] for a plain name off Windows).
+// files: the stat calls, replaceable so a test can simulate an alias that refuses stat.
+export function findOnPath(env, name = "codex", extensions = [".exe", ".cmd", ".bat"], files = { stat: statSync, lstat: lstatSync }) {
   const ownExtension = /\.(exe|cmd|bat|com)$/i.test(name);
   const base = ownExtension ? name.slice(0, name.lastIndexOf(".")) : name;
-  const extensions = ownExtension ? [name.slice(name.lastIndexOf("."))] : [".exe", ".cmd", ".bat"];
+  if (ownExtension) extensions = [name.slice(name.lastIndexOf("."))];
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
   const directories = String(pathKey ? env[pathKey] : "").split(delimiter).map((value) => value.trim().replace(/^"|"$/g, "").trim()).filter(Boolean);
   let refused = null;
@@ -390,24 +392,24 @@ function findOnWindowsPath(env, name = "codex") {
     for (const extension of extensions) {
       const candidate = join(directory, `${base}${extension}`);
       try {
-        if (!statSync(candidate).isFile()) continue;
+        if (!files.stat(candidate).isFile()) continue;
       } catch (error) {
         // A Store app's App Execution Alias (a reparse point under WindowsApps) refuses stat with
         // EACCES but launches fine; accept it when the link itself is there and is not a folder.
         // Only in a WindowsApps folder, where Store aliases live: elsewhere an unreadable file is
         // skipped, so a usable codex later on PATH is still found.
-        if (!(extension.toLowerCase() === ".exe" && error?.code === "EACCES" && win32.basename(directory).toLowerCase() === "windowsapps" && isLaunchableAlias(candidate))) continue;
+        if (!(extension.toLowerCase() === ".exe" && error?.code === "EACCES" && win32.basename(directory).toLowerCase() === "windowsapps" && isLaunchableAlias(candidate, files.lstat))) continue;
       }
-      if (!/^\.(exe|com)$/i.test(extension) && candidate.includes("%")) refused ??= candidate;
+      if (/^\.(cmd|bat)$/i.test(extension) && candidate.includes("%")) refused ??= candidate;
       else return candidate;
     }
   }
   return refused;
 }
 
-function isLaunchableAlias(candidate) {
+function isLaunchableAlias(candidate, lstat) {
   try {
-    return !lstatSync(candidate).isDirectory();
+    return !lstat(candidate).isDirectory();
   } catch {
     return false;
   }

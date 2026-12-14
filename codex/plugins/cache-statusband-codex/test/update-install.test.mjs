@@ -181,6 +181,20 @@ test("--install when Grok already moved the clone past the pending commit says s
   assert.equal(existsSync(`${codexPaths(w.home).state}.lock`), false, "the lock is released");
 });
 
+test("--install finds a pwsh that is a Store App Execution Alias, which refuses stat with EACCES", { skip: process.platform === "win32" ? false : "Store aliases exist on Windows only" }, async (t) => {
+  const w = await world(t);
+  const alias = "C:\\Users\\x\\AppData\\Local\\Microsoft\\WindowsApps";
+  const files = {
+    stat: () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); },
+    lstat: () => ({ isDirectory: () => false }),
+  };
+  let asked = 0;
+  let said = "";
+  await runInstall({ home: w.home, revision: w.pending, env: { PATH: alias }, files, runGit: () => { asked += 1; return { ok: false, out: "", err: "" }; }, stderr: { write: (text) => { said += text; } } });
+  assert.doesNotMatch(said, /pwsh.*not found/);
+  assert.equal(asked, 1, "it got past the pwsh lookup to the first git call");
+});
+
 test("--install refuses before touching the clone when pwsh cannot be found on an absolute PATH entry", async (t) => {
   const w = await world(t);
   const empty = await mkdtemp(join(tmpdir(), "csb-no-pwsh-"));
