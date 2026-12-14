@@ -1302,6 +1302,25 @@ exit /b 0
   & (Join-Path $plainRoot "install.ps1") -CodexHome $plainHome -SkipCliLink 3>$null | Out-Null
   if (Test-Path -LiteralPath (Join-Path $plainHome "cache-statusband-codex\update.json")) { throw "An install from a copied codex folder kept or wrote an update.json" }
 
+  # An update.json that is a symbolic link is removed as the link it is; what it points at is kept.
+  $linkedHome = Join-Path $testHome "plain-linked-home"
+  New-Item -ItemType Directory -Path (Join-Path $linkedHome "cache-statusband-codex") | Out-Null
+  $linkedTarget = Join-Path $testHome "plain-linked-target.json"
+  [IO.File]::WriteAllText($linkedTarget, "keep me")
+  $linkedPath = Join-Path $linkedHome "cache-statusband-codex\update.json"
+  $linkedMade = $true
+  try {
+    New-Item -ItemType SymbolicLink -Path $linkedPath -Target $linkedTarget -ErrorAction Stop | Out-Null
+  } catch {
+    $linkedMade = $false
+    Write-Host "SKIPPED the update.json symbolic-link test: a symbolic link cannot be created here ($($_.Exception.Message))"
+  }
+  if ($linkedMade) {
+    & (Join-Path $plainRoot "install.ps1") -CodexHome $linkedHome -SkipCliLink 3>$null | Out-Null
+    if ($null -ne (Get-Item -LiteralPath $linkedPath -Force -ErrorAction SilentlyContinue)) { throw "A symbolic-link update.json was not removed" }
+    if ([IO.File]::ReadAllText($linkedTarget) -ne "keep me") { throw "Removing a symbolic-link update.json changed or deleted its target" }
+  }
+
   # The journey, through the real hook and the real installer: the hook starts the worker, which records a
   # verified newer commit (the API is answered by the fetch preload); the next session start shows the notice;
   # the notice's exact command installs that commit; the next start shows no notice. A clone that moved after the

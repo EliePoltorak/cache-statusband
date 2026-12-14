@@ -818,7 +818,8 @@ $updatePath = Join-Path (Join-Path $CodexHome "cache-statusband-codex") "update.
 try {
   $checkout = Get-CheckoutState
   if ($checkout.Problem) {
-    if (Test-Path -LiteralPath $updatePath) { Remove-Item -LiteralPath (Resolve-ReplaceTarget $updatePath "update.json") -Force }
+    # The entry itself, by its literal path: a link is removed and its target kept (and a dangling link is found too).
+    if ($null -ne (Get-Item -LiteralPath $updatePath -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $updatePath -Force }
     Write-Host "Update notices are off for this install: $($checkout.Problem)."
   } else {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $updatePath) | Out-Null
