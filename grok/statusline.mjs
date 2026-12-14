@@ -9,6 +9,7 @@
  * the percentage /usage shows). This script reads the last
  * of those lines and shows the percent and reset only when the period is
  * weekly and still open. It does not use the network and does not read a token.
+ * (Once a day it also starts a detached update worker after printing; see startUpdateWorker.)
  */
 
 import { spawn } from "node:child_process";
