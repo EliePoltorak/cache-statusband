@@ -120,6 +120,43 @@ test("--install still updates when the user's global git config and global attri
   assert.equal(await readFile(join(w.clone, "pending.txt"), "utf8"), "the commit that passed its checks");
 });
 
+test("--install still fast-forwards when the clone's config turns on merge.verifySignatures with a gpg program: that program never runs", needsPwsh, async (t) => {
+  const w = await world(t);
+  // A commit carrying a (fake) signature header, so that git would call the gpg program to check it.
+  const plain = await w.commit("signed.txt", "signed");
+  const raw = w.git(w.work, "cat-file", "commit", plain).replace(/^(committer .*)$/m, "$1\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----");
+  const signed = spawnSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], { cwd: w.work, input: `${raw}\n`, encoding: "utf8", env: w.env }).stdout.trim();
+  w.git(w.work, "update-ref", "refs/heads/main", signed);
+  w.git(w.work, "push", w.up, "main");
+  await w.setup({ pendingInstall: signed });
+  const marker = join(w.root, "gpg-ran");
+  const gpg = join(w.root, "fake-gpg.sh");
+  await writeFile(gpg, '#!/bin/sh\necho ran > "$CSB_MARKER"\nexit 1\n', { mode: 0o755 });
+  w.git(w.clone, "config", "--local", "merge.verifySignatures", "true");
+  w.git(w.clone, "config", "--local", "gpg.program", gpg.replaceAll("\\", "/"));
+  assert.equal((await w.install({ CSB_MARKER: marker })).code, 0);
+  assert.equal(w.head(), signed);
+  assert.equal(existsSync(marker), false, "the gpg program was never started");
+});
+
+test("--install refuses an ext:: transport that the clone's own url.insteadOf points the pinned URL at, even with protocol.ext.allow=always: nothing runs", needsPwsh, async (t) => {
+  const w = await world(t);
+  const marker = join(w.root, "ext-ran");
+  const script = join(w.root, "ext.sh");
+  await writeFile(script, '#!/bin/sh\necho ran > "$CSB_MARKER"\nexit 1\n', { mode: 0o755 });
+  const empty = join(w.root, "empty-gitconfig");
+  await writeFile(empty, "");
+  w.git(w.clone, "config", "--local", "protocol.ext.allow", "always");
+  w.git(w.clone, "config", "--local", `url.ext::sh ${script.replaceAll("\\", "/")}.insteadOf`, "https://github.com/EliePoltorak/cache-statusband.git");
+  const before = w.head();
+  const result = await w.install({ GIT_CONFIG_GLOBAL: empty, CSB_MARKER: marker });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Nothing was changed\.\n$/);
+  assert.equal(existsSync(marker), false, "the ext:: command never ran");
+  assert.equal(w.head(), before);
+  assert.equal(await w.record(), null, "the installer was never started");
+});
+
 const refusals = [
   ["the pending commit is not in upstream main's history", async (w) => {
     w.git(w.work, "checkout", "-b", "side", w.first);

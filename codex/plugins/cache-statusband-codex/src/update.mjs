@@ -228,7 +228,7 @@ function gitRunner(clone, env, deadlineAt, files) {
     if (!exe) return { ok: false, out: "", err: "git was not found on PATH" };
     const left = deadlineAt - Date.now();
     if (left <= 0) return { ok: false, out: "", err: "out of time" };
-    const result = spawnSync(exe, ["-c", "core.askPass=", "-c", `core.hooksPath=${noHooks}`, "-c", `core.attributesFile=${noAttributes}`, "-c", "core.fsmonitor=false", ...args], {
+    const result = spawnSync(exe, ["-c", "core.askPass=", "-c", `core.hooksPath=${noHooks}`, "-c", `core.attributesFile=${noAttributes}`, "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "merge.verifySignatures=false", ...args], {
       cwd: clone, env: childEnv, encoding: "utf8", shell: false, windowsHide: true, timeout: Math.min(left, 120_000), maxBuffer: 1 << 20,
     });
     return { ok: result.status === 0, out: String(result.stdout ?? "").trim(), err: String(result.stderr || result.error?.message || "").trim().split(/\r?\n/)[0] };
