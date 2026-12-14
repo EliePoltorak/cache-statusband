@@ -641,7 +641,8 @@ function startUpdateWorker() {
     if (!statSync(state).isFile()) return;
     last = JSON.parse(readFileSync(state, "utf8")).lastCheck;
   } catch (err) {
-    if (!err || err.code !== "ENOENT") last = null;
+    // missing or corrupt: due (the worker rewrites it); unreadable: not, or every refresh would start a worker
+    if (err?.code !== "ENOENT" && !(err instanceof SyntaxError)) return;
   }
   const now = Date.now();
   // the same rule as the worker's: a check dated in the future does not hold the throttle

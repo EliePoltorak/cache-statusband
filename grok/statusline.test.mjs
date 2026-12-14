@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -1166,6 +1167,17 @@ describe("auto-update", () => {
     while (world.requests().length === count && Date.now() < end) await wait(50);
     assert.ok(world.requests().length > count);
     await world.finished();
+  });
+
+  it("a corrupt state file counts as due, and the worker replaces it", async () => {
+    const world = makeWorld();
+    const clone = realpathSync(world.clone);
+    const name = `cache-statusband-update-${createHash("sha256").update(clone).digest("hex").slice(0, 16)}.json`;
+    writeFileSync(join(world.tmp, name), "{not json");
+    world.status();
+    const state = await world.finished();
+    assert.equal(typeof state.lastCheck, "number");
+    assert.ok(world.requests().length > 0);
   });
 
   it("an unusable temp folder still prints the line within its budget and starts no worker", async () => {
