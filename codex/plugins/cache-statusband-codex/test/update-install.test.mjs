@@ -157,6 +157,27 @@ test("--install refuses an ext:: transport that the clone's own url.insteadOf po
   assert.equal(await w.record(), null, "the installer was never started");
 });
 
+test("installer probe ignores inherited repository paths, disables fsmonitor and refuses filters before status", async (t) => {
+  const w = await world(t);
+  const marker = join(w.root, "monitor-ran");
+  const monitor = join(w.root, "monitor.sh");
+  await writeFile(monitor, '#!/bin/sh\necho ran > "$CSB_MARKER"\nexit 1\n', { mode: 0o755 });
+  w.git(w.clone, "config", "--local", "core.fsmonitor", monitor.replaceAll("\\", "/"));
+  const probe = () => {
+    const result = spawnSync(process.execPath, [script, "--checkout-state", w.clone], {
+      encoding: "utf8", env: { ...w.env, CSB_MARKER: marker, GIT_DIR: join(w.work, ".git"), GIT_WORK_TREE: w.work },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(marker), false, "the monitor never ran");
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(probe(), { head: w.first });
+  await appendFile(w.env.GIT_CONFIG_GLOBAL, '[filter "marker"]\n\tclean = echo ran > "$CSB_MARKER"\n');
+  await writeFile(join(w.clone, ".git", "info", "attributes"), "*.ps1 filter=marker\n");
+  await appendFile(join(w.clone, "codex", "install.ps1"), "\n# edit\n");
+  assert.match(probe().problem, /info\/attributes.*filter driver/);
+});
+
 const refusals = [
   ["the pending commit is not in upstream main's history", async (w) => {
     w.git(w.work, "checkout", "-b", "side", w.first);
@@ -164,6 +185,28 @@ const refusals = [
     w.git(w.work, "push", w.up, "side");
     await w.setup({ pendingInstall: side });
   }, /upstream main's history/],
+  ["the pending revision differs from the verified revision", async (w) => {
+    const path = codexPaths(w.home).state;
+    const state = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...state, verified: w.tip }));
+  }, /no verified update/],
+  ["git status would hide an untracked file", async (w) => {
+    w.git(w.clone, "config", "status.showUntrackedFiles", "no");
+    await writeFile(join(w.clone, "stray.txt"), "mine");
+  }, /local changes/],
+  ["a tracked file is marked assume-unchanged", async (w) => {
+    w.git(w.clone, "update-index", "--assume-unchanged", "codex/install.ps1");
+    await appendFile(join(w.clone, "codex/install.ps1"), "\n# not the verified file\n");
+  }, /assume-unchanged/],
+  ["an ignored attributes file would introduce a filter", async (w) => {
+    await appendFile(join(w.clone, ".git", "info", "exclude"), ".gitattributes\n");
+    await writeFile(join(w.clone, ".gitattributes"), "*.txt filter=x\n");
+  }, /attributes/],
+  ["a staged attributes file would introduce a filter", async (w) => {
+    await writeFile(join(w.clone, ".gitattributes"), "*.txt filter=x\n");
+    w.git(w.clone, "add", ".gitattributes");
+    await writeFile(join(w.clone, ".gitattributes"), "# no filter in the worktree\n");
+  }, /attributes.*filter/],
   ["the clone has local changes", async (w) => { await writeFile(join(w.clone, "stray.txt"), "mine"); }, /local changes/],
   ["the clone is not on main", async (w) => { w.git(w.clone, "checkout", "-b", "other"); }, /not on branch main/],
   ["the clone's own config defines a filter driver", async (w) => { w.git(w.clone, "config", "--local", "filter.x.smudge", "cat"); }, /filter driver/],

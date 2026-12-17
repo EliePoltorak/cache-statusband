@@ -79,6 +79,19 @@ for (const [title, build, expected] of gateTable) {
   });
 }
 
+test("gate: missing or inconsistent totals are not evidence of a full check list; API requests refuse redirects", async () => {
+  for (const total_count of [undefined, null, "3", 2]) {
+    const { fetchImpl } = fakeApi(tipRoutes(green(), { total_count }));
+    const options = [];
+    const result = await verifiedTip((url, init) => {
+      options.push(init.redirect);
+      return fetchImpl(url);
+    });
+    assert.equal(result.unsure, true);
+    assert.deepEqual(options, ["error", "error"]);
+  }
+});
+
 test("gate: a list cut off at 100 runs is not trusted", async () => {
   const { fetchImpl } = fakeApi(tipRoutes(green(), { total_count: 101 }));
   assert.match((await verifiedTip(fetchImpl)).reason, /more/i);
@@ -139,16 +152,22 @@ test("the notice names the commit and quotes its paths as PowerShell single-quot
   const script = fileURLToPath(new URL("../src/update.mjs", import.meta.url));
   assert.equal(
     noticeText({ sha, codexHome: "C:\\Users\\a b\\it's\\.codex" }),
-    `cache-statusband: version 0123456 passed its checks. To install it, run: node '${script.replaceAll("'", "''")}' --install --revision ${sha} --home 'C:\\Users\\a b\\it''s\\.codex', then re-review the hooks in /hooks if Codex asks.`,
+    `cache-statusband: version 0123456 passed its checks. Re-review hooks in /hooks after installing if prompted. Install in PowerShell:\nnode '${script.replaceAll("'", "''")}' --install --revision ${sha} --home 'C:\\Users\\a b\\it''s\\.codex'`,
   );
   assert.ok(script.endsWith(`${process.platform === "win32" ? "\\" : "/"}src${process.platform === "win32" ? "\\" : "/"}update.mjs`), script);
+});
+
+test("the notice omits a command when the home would break up or reorder the displayed line", () => {
+  for (const control of ["\n", "\u202e", "\u2028"]) {
+    assert.equal(noticeText({ sha: TIP, codexHome: `a${control}b` }), null);
+  }
 });
 
 test("the notice doubles every character PowerShell reads as a single quote (U+2018 U+2019 U+201A U+201B and ')", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const home = "C:\\a\u2018b\u2019c\u201Ad\u201Be'f";
   const doubled = "C:\\a\u2018\u2018b\u2019\u2019c\u201A\u201Ad\u201B\u201Be''f";
-  assert.ok(noticeText({ sha, codexHome: home }).endsWith(`--home '${doubled}', then re-review the hooks in /hooks if Codex asks.`));
+  assert.ok(noticeText({ sha, codexHome: home }).endsWith(`--home '${doubled}'`));
 });
 
 // ---- runUpdate: the throttle, the lock and what is recorded (Codex mode: no git at all) ----

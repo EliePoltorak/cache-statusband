@@ -388,7 +388,9 @@ export function findOnPath(env, name = "codex", extensions = [".exe", ".cmd", ".
   for (const directory of directories) {
     // A relative PATH entry (".", say) names the current folder, which is exactly where a planted
     // codex.exe would sit; only absolute folders are searched.
-    if (!absoluteOrNull(directory)) continue;
+    // POSIX git and pwsh have no extension and use / as their root; the Windows check
+    // deliberately rejects a single leading slash because it would depend on the current drive.
+    if (process.platform === "win32" ? !absoluteOrNull(directory) : !directory.startsWith("/")) continue;
     for (const extension of extensions) {
       const candidate = join(directory, `${base}${extension}`);
       try {

@@ -1277,6 +1277,18 @@ exit /b 0
     if ($refusal -notmatch $case.Pattern -or $refusal -notmatch "Nothing was changed|nothing was changed") { throw "-ExpectRevision with $($case.Name) was not refused cleanly: $refusal" }
     if (Test-Path -LiteralPath $expectHome) { throw "-ExpectRevision with $($case.Name) still changed the Codex home" }
   }
+  # Both direct revision checking and notice registration must refuse an unsafe git filter.
+  Invoke-TestGit $uw.Clone @("config", "--local", "filter.test.clean", "cat") | Out-Null
+  try {
+    $refusal = ""
+    try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+    if ($refusal -notmatch "filter driver" -or (Test-Path -LiteralPath $expectHome)) { throw "A clone with a filter was not refused before registration: $refusal" }
+    $filterHome = Join-Path $testHome "filter-install"
+    $filterOutput = (& $uw.Installer -CodexHome $filterHome -SkipCliLink *>&1 | Out-String)
+    if ((Get-UpdateJson $filterHome) -or $filterOutput -notmatch "Update notices are off.*filter driver") { throw "An unsafe checkout was recorded for notices: $filterOutput" }
+  } finally {
+    Invoke-TestGit $uw.Clone @("config", "--local", "--unset", "filter.test.clean") | Out-Null
+  }
   [IO.File]::WriteAllText((Join-Path $uw.Clone "stray.txt"), "x")
   $refusal = ""
   try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
@@ -1348,10 +1360,21 @@ exit /b 0
   # installs it; the next start shows no notice. A clone that diverged after the check is refused by the same
   # command, and upstream moving on after the check does not change which commit is installed.
   $api = "https://api.github.com/repos/EliePoltorak/cache-statusband"
-  $preload = ([uri](Join-Path $root "plugins\cache-statusband-codex\fixtures\fetch-preload.mjs")).AbsoluteUri
+  $preload = [Uri]::new((Join-Path $root "plugins\cache-statusband-codex\fixtures\fetch-preload.mjs"), [UriKind]::Absolute).AbsoluteUri
   function Get-InstalledPlugin($Context) {
     return (Get-ChildItem -LiteralPath (Join-Path $Context.Home "plugins\cache") -Recurse -Filter session-start.mjs | Select-Object -First 1 | ForEach-Object { Split-Path -Parent (Split-Path -Parent $_.FullName) })
   }
+  # The shared checkout can advance (as Grok does) without replacing the hooks Codex registered.
+  $hookPath = "plugins\cache-statusband-codex\hooks\session-start.mjs"
+  $cachedHook = Join-Path (Get-InstalledPlugin @{ Home = $expectHome }) "hooks\session-start.mjs"
+  $originalHash = (Get-FileHash -LiteralPath $cachedHook).Hash
+  [IO.File]::AppendAllText((Join-Path $uw.Work "codex\$hookPath"), "`n// new hook revision`n")
+  $nextCommit = Add-UpstreamCommit $uw "shared-clone-update.txt"
+  Invoke-TestGit $uw.Clone @("fetch", "origin", "main") | Out-Null
+  Invoke-TestGit $uw.Clone @("merge", "--ff-only", $nextCommit) | Out-Null
+  if ((Get-FileHash -LiteralPath (Join-Path $uw.Clone "codex\$hookPath")).Hash -eq $originalHash) { throw "The shared checkout's hook did not advance" }
+  if ((Get-FileHash -LiteralPath $cachedHook).Hash -ne $originalHash -or (Get-UpdateJson $expectHome).installed -ne $uw.First) { throw "The shared checkout update changed the cached hook or recorded revision" }
+
   function Invoke-JourneyHook($Context) {
     $settings = @{
       CODEX_HOME = $Context.Home
@@ -1402,7 +1425,7 @@ exit /b 0
     }
     if (-not $recorded -or $recorded.pendingInstall -ne $context.Second) { throw "The worker did not record the verified commit as pending: $($recorded | ConvertTo-Json -Compress)" }
     $notice = (Invoke-JourneyHook $context | ConvertFrom-Json).systemMessage
-    $match = [regex]::Match([string]$notice, '^cache-statusband: version (?<short>[0-9a-f]{7}) passed its checks\. To install it, run: (?<command>node .+), then re-review the hooks in /hooks if Codex asks\.$')
+    $match = [regex]::Match([string]$notice, '^cache-statusband: version (?<short>[0-9a-f]{7}) passed its checks\. Re-review hooks in /hooks after installing if prompted\. Install in PowerShell:\n(?<command>node .+)$')
     if (-not $match.Success -or $match.Groups['short'].Value -ne $context.Second.Substring(0, 7)) { throw "The next session start did not show the notice for $($context.Second): $notice" }
     $context.Command = $match.Groups['command'].Value
     if ($context.Command -notmatch " --install --revision $($context.Second) --home " -or $context.Command -match 'SkipCliLink|git -C|pull') { throw "The notice's command is not the expected one: $($context.Command)" }
@@ -1412,7 +1435,7 @@ exit /b 0
   # at the world's local bare repo (insteadOf in a temp GIT_CONFIG_GLOBAL): nothing reaches the network.
   function Invoke-NoticeCommand($Context) {
     $gitConfig = Join-Path $Context.World.Root "launcher-gitconfig"
-    [IO.File]::WriteAllText($gitConfig, "[url `"$(([uri]$Context.World.Bare).AbsoluteUri)`"]`n`tinsteadOf = https://github.com/EliePoltorak/cache-statusband.git`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($gitConfig, "[url `"$([Uri]::new($Context.World.Bare, [UriKind]::Absolute).AbsoluteUri)`"]`n`tinsteadOf = https://github.com/EliePoltorak/cache-statusband.git`n", [Text.UTF8Encoding]::new($false))
     $saved = [Environment]::GetEnvironmentVariable("GIT_CONFIG_GLOBAL")
     [Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $gitConfig)
     try {

@@ -86,7 +86,7 @@ In a terminal, plugin auto-update is skipped, and the menu item hidden, while Cl
 
 ### Codex and Grok updates
 
-The Codex and Grok ports check once a day, from inside what they already run, whether upstream `main` has a newer commit whose GitHub checks all passed. The Grok status line then fast-forwards its clone to that commit; the Codex hook only tells you, once, with a command that installs exactly that commit. Neither runs unless it is quiet to do so, neither delays a session, and `CACHE_STATUSBAND_AUTO_UPDATE=0` in the environment turns both off. Details: [`codex/README.md`](codex/README.md#update-notices) and [`grok/README.md`](grok/README.md#updating-itself). The Claude Code port is unaffected (see Updates above).
+The Codex and Grok ports check once a day, from inside what they already run, whether upstream `main` has a newer commit whose GitHub checks all passed. The Grok status line then fast-forwards its clone to that commit; the Codex hook shows a PowerShell command at each session start while that update is pending. Run it to install exactly the named commit. Neither runs unless it is quiet to do so, neither delays a session, and `CACHE_STATUSBAND_AUTO_UPDATE=0` in the environment turns both off. Details: [`codex/README.md`](codex/README.md#update-notices) and [`grok/README.md`](grok/README.md#updating-itself). The Claude Code port is unaffected (see Updates above).
 
 ## Commands
 

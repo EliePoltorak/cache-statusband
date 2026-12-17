@@ -113,11 +113,14 @@ test("the notice no longer names the clone or -SkipCliLink: --install takes both
   assert.doesNotMatch(out.systemMessage, /SkipCliLink|git -C|pull/);
 });
 
-test("no notice when the pending commit is the one installed, or the check was for another install, or nothing is pending", async (t) => {
+test("no notice for stale, malformed, unverified or already-installed state", async (t) => {
   for (const [config, state] of [
     [{ installed: TIP }, pending],
     [{}, { ...pending, installed: "c".repeat(40) }],
     [{}, { ...pending, pendingInstall: null }],
+    [{}, { ...pending, verified: null }],
+    [{}, { ...pending, version: 2 }],
+    [{}, { ...pending, verified: "b".repeat(39) + "c" }],
     [{}, { ...pending, pendingInstall: "main" }],
   ]) {
     const { home } = await world(t, { config, state });

@@ -530,34 +530,30 @@ if (-not (Test-Path -LiteralPath $pluginRoot -PathType Container)) {
   throw "Plugin folder not found: $pluginRoot"
 }
 
-# The repository this installer sits in is the folder above codex\. git is run by its full path (never a
-# bare name, which Windows would first look for in the current folder), with the same guard as the other tools.
+# An explicit install trusts this checkout's own scripts. Use the launcher's local-only probe
+# for both revision checks, so installer git calls never lose its hook/filter/replace-ref guards.
 $cloneRoot = Split-Path -Parent $repositoryRoot
-$gitCommand = Get-Command git -All -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq "Application" } | Select-Object -First 1 -ExpandProperty Source
-function Invoke-Git([string[]]$Arguments) {
+function Get-CheckoutState {
+  $notClean = { param([string]$Why) [pscustomobject]@{ Head = $null; Problem = $Why } }
+  $node = Get-Command node -All -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq "Application" -and (-not $IsWindows -or $_.Source -match '\.exe$') } | Select-Object -First 1 -ExpandProperty Source
+  if (-not $node) { return (& $notClean "node was not found on PATH") }
   $previousNoCurrentFolder = $env:NoDefaultCurrentDirectoryInExePath
   try {
     $env:NoDefaultCurrentDirectoryInExePath = "1"
-    $output = & $gitCommand -C $cloneRoot @Arguments 2>$null
-    return [pscustomobject]@{ Exit = $LASTEXITCODE; Output = (@($output) -join "`n").Trim() }
+    $output = & $node (Join-Path $pluginRoot "src\update.mjs") --checkout-state $cloneRoot 2>$null
+    if ($LASTEXITCODE -eq 0) {
+      $result = $output | ConvertFrom-Json
+      if ($result.problem) { return (& $notClean $result.problem) }
+      if ($result.head -is [string] -and $result.head -cmatch '^[0-9a-f]{40}$') {
+        return [pscustomobject]@{ Head = $result.head; Problem = $null }
+      }
+    }
+  } catch {
+    # A missing or unusable probe cannot certify a revision.
   } finally {
     $env:NoDefaultCurrentDirectoryInExePath = $previousNoCurrentFolder
   }
-}
-# Head is the commit of a clean git checkout whose top folder is $cloneRoot; otherwise Head is $null and
-# Problem says why not (a copied codex folder, a clone with changes, or a repository above this one).
-function Get-CheckoutState {
-  $notClean = { param([string]$Why) [pscustomobject]@{ Head = $null; Problem = $Why } }
-  if (-not $gitCommand) { return (& $notClean "git was not found on PATH") }
-  $top = Invoke-Git @("rev-parse", "--show-toplevel")
-  if ($top.Exit -ne 0 -or -not $top.Output) { return (& $notClean "this is not a git checkout") }
-  $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-  if (-not [IO.Path]::GetFullPath($top.Output).TrimEnd('\', '/').Equals([IO.Path]::GetFullPath($cloneRoot).TrimEnd('\', '/'), $comparison)) { return (& $notClean "the git checkout around it is not the top folder of this repository") }
-  $head = Invoke-Git @("rev-parse", "HEAD")
-  $status = Invoke-Git @("status", "--porcelain")
-  if ($head.Exit -ne 0 -or $head.Output -notmatch '^[0-9a-f]{40}$' -or $status.Exit -ne 0) { return (& $notClean "git could not report this checkout's commit or state") }
-  if ($status.Output) { return (& $notClean "the checkout has uncommitted changes") }
-  return [pscustomobject]@{ Head = $head.Output; Problem = $null }
+  return (& $notClean "could not verify this checkout's commit and state")
 }
 
 if ($PSBoundParameters.ContainsKey("ExpectRevision")) {

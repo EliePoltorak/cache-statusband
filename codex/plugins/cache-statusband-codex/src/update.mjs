@@ -3,14 +3,14 @@
 // Grok status line (--port grok). It never delays either: it runs at the lowest priority with a
 // 5-minute deadline, and when anything is unsure it does nothing.
 //
-// The Codex side runs NO git: a hook Codex trusts never acts on a checkout the user controls. It
+// The Codex hook and its background worker run NO git: a hook Codex trusts never acts on a checkout the user controls. It
 // only learns from GitHub's API that a newer commit passed its checks, and records it so the hook
 // can show a notice whose command makes the installer refuse any other commit.
 // The Grok side runs from the clone itself (anything the clone's git config could launch, the clone
 // already launches), so it fast-forwards that clone.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { constants as osConstants, setPriority, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -79,19 +79,22 @@ const quote = (value) => `'${String(value).replace(/['\u2018\u2019\u201A\u201B]/
 // The commit the last daily check vouched for, when it is for this very install and is not the one
 // installed already; otherwise null. The notice and --install both go by this one rule.
 export function pendingInstall(config, state) {
-  const pending = state?.installed === config.installed ? state.pendingInstall : null;
+  const pending = state?.version === 1 && state.installed === config.installed && state.pendingInstall === state.verified ? state.pendingInstall : null;
   return typeof pending === "string" && SHA.test(pending) && pending !== config.installed ? pending : null;
 }
 
 // The notice (owner approval pending on this wording: keep it in this one function so it can be swapped).
 // The command is this very script, as installed beside the hook that shows the notice.
 export function noticeText({ sha, codexHome }) {
-  return `cache-statusband: version ${sha.slice(0, 7)} passed its checks. To install it, run: node ${quote(fileURLToPath(import.meta.url))} --install --revision ${sha} --home ${quote(codexHome)}, then re-review the hooks in /hooks if Codex asks.`;
+  const script = fileURLToPath(import.meta.url);
+  if (hasControl(script) || hasControl(codexHome)) return null;
+  return `cache-statusband: version ${sha.slice(0, 7)} passed its checks. Re-review hooks in /hooks after installing if prompted. Install in PowerShell:\nnode ${quote(script)} --install --revision ${sha} --home ${quote(codexHome)}`;
 }
 
 async function getJson(fetchImpl, url) {
   const response = await fetchImpl(url, {
     headers: { accept: "application/vnd.github+json", "user-agent": "cache-statusband-update", "x-github-api-version": "2022-11-28" },
+    redirect: "error",
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -127,7 +130,7 @@ export async function verifiedTip(fetchImpl = fetch) {
   } catch (error) {
     return { reason: `could not read upstream: ${error?.message ?? error}`, unsure: true };
   }
-  if (!Array.isArray(body?.check_runs)) return { reason: "the API's check list has an unexpected shape", unsure: true };
+  if (!Array.isArray(body?.check_runs) || !Number.isSafeInteger(body.total_count) || body.total_count < body.check_runs.length) return { reason: "the API's check list has an unexpected shape", unsure: true };
   // shortcut: more than 100 runs on one commit is not paged through; it is treated as unsure.
   if (body.total_count > body.check_runs.length) return { reason: "the commit has more check runs than one page holds", unsure: true };
   const problem = checksProblem(body.check_runs);
@@ -180,7 +183,7 @@ export async function runUpdate({ port, home, statePath, clone, now = Date.now()
     const previous = await readState(statePath);
     if (!checkDue(previous, now)) return null;
     const base = { version: 1, ...(config ? { installed: config.installed } : {}) };
-    const sameInstall = !config || previous?.installed === config.installed;
+    const sameInstall = !config || (previous?.version === 1 && previous.installed === config.installed);
     const known = { verified: sameInstall ? previous?.verified ?? null : null, pendingInstall: sameInstall ? previous?.pendingInstall ?? null : null };
     // The day's check is recorded before any network step, so a worker that dies still counts.
     await writeState(statePath, { ...base, lastCheck: now, ...known, result: "started" });
@@ -224,6 +227,10 @@ function gitRunner(clone, env, deadlineAt, files) {
   writeFileSync(noAttributes, "");
   // GIT_NO_REPLACE_OBJECTS: a replace ref in the clone must not swap the verified commit's content for another.
   const childEnv = { ...env, GIT_NO_REPLACE_OBJECTS: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", NoDefaultCurrentDirectoryInExePath: "1" };
+  // A git hook or IDE can leave these set for its own repository. Always inspect the intended clone.
+  for (const key of Object.keys(childEnv)) {
+    if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|NAMESPACE|ATTR_SOURCE|CONFIG)$/i.test(key)) delete childEnv[key];
+  }
   const run = (args) => {
     if (!exe) return { ok: false, out: "", err: "git was not found on PATH" };
     const left = deadlineAt - Date.now();
@@ -231,7 +238,8 @@ function gitRunner(clone, env, deadlineAt, files) {
     const result = spawnSync(exe, ["-c", "core.askPass=", "-c", `core.hooksPath=${noHooks}`, "-c", `core.attributesFile=${noAttributes}`, "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "merge.verifySignatures=false", ...args], {
       cwd: clone, env: childEnv, encoding: "utf8", shell: false, windowsHide: true, timeout: Math.min(left, 120_000), maxBuffer: 1 << 20,
     });
-    return { ok: result.status === 0, out: String(result.stdout ?? "").trim(), err: String(result.stderr || result.error?.message || "").trim().split(/\r?\n/)[0] };
+    const output = String(result.stdout ?? "");
+    return { ok: result.status === 0, status: result.status, out: args.includes("-z") ? output : output.trim(), err: String(result.stderr || result.error?.message || "").trim().split(/\r?\n/)[0] };
   };
   run.cleanup = () => rmSync(scratch, { recursive: true, force: true });
   return run;
@@ -250,33 +258,81 @@ const notTop = "the clone is not the top folder of a git checkout";
 
 // A filter driver in the clone's own config could rewrite checked-out files while HEAD still names the verified commit.
 function filterProblem(git) {
-  const filters = git(["config", "--local", "--get-regexp", "^filter\\."]);
+  const filters = git(["config", "--local", "--includes", "--get-regexp", "^filter\\."]);
+  if (!filters.ok && filters.status !== 1) return "could not inspect the clone's git filters";
   return filters.ok && filters.out ? "the clone's own git config defines a filter driver (filter.*), which could rewrite checked-out files" : null;
 }
 
 // A filter driver only runs for a path some attributes file gives `filter=`. The user's global and system
 // attributes are switched off in gitRunner; this reads the rest: the clone's .git/info/attributes and the
-// .gitattributes files tracked at HEAD and at the commit about to be checked out. Unsetting it (-filter) is fine.
+// .gitattributes files in the worktree, index, HEAD and incoming commit. Unsetting (-filter) is fine.
 const filterAttribute = (text) => text.split(/\r?\n/).some((line) => !line.trimStart().startsWith("#") && line.trim().split(/\s+/).slice(1).some((attribute) => /^filter(=|$)/.test(attribute)));
 
 function attributesProblem(git, clone, sha) {
   const info = git(["rev-parse", "--git-path", "info/attributes"]);
   if (!info.ok || !info.out) return "could not locate the clone's info/attributes file";
   try {
-    if (filterAttribute(readFileSync(resolve(clone, info.out), "utf8"))) return "the clone's .git/info/attributes assigns a filter driver (filter=), which could rewrite checked-out files";
+    const file = resolve(clone, info.out);
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > (1 << 20)) return "cannot safely inspect the clone's .git/info/attributes";
+    if (filterAttribute(readFileSync(file, "utf8"))) return "the clone's .git/info/attributes assigns a filter driver (filter=), which could rewrite checked-out files";
   } catch (error) {
     if (error?.code !== "ENOENT") return "could not read the clone's .git/info/attributes";
   }
-  for (const rev of ["HEAD", sha]) {
+  // Even git status can run a clean filter, before we know whether this clone is dirty. Check
+  // worktree and index attributes first, including ignored files (no --exclude-standard here).
+  const attrs = git(["ls-files", "--cached", "--others", "-z", "--", ":(icase,glob)**/.gitattributes"]);
+  if (!attrs.ok) return "could not list the checkout's attributes";
+  for (const path of attrs.out.split("\0").filter(Boolean)) {
+    const indexed = git(["cat-file", "blob", `:${path}`]);
+    if (!indexed.ok || hasControl(path)) return "the clone has local changes (untracked or unreadable attributes)";
+    try {
+      const file = join(clone, path);
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.size > (1 << 20)) return "cannot safely inspect the checkout's attributes";
+      if (filterAttribute(indexed.out) || filterAttribute(readFileSync(file, "utf8"))) return "the checkout's attributes assign a filter driver";
+    } catch {
+      return "could not read the checkout's attributes";
+    }
+  }
+  for (const rev of sha ? ["HEAD", sha] : ["HEAD"]) {
     const listed = git(["ls-tree", "-r", "-z", "--name-only", rev]);
     if (!listed.ok) return `could not list the files of ${rev === "HEAD" ? "the clone's HEAD" : "the verified commit"}`;
     for (const path of listed.out.split("\0")) {
-      if (path !== ".gitattributes" && !path.endsWith("/.gitattributes")) continue;
-      const file = git(["show", `${rev}:${path}`]);
+      if (!/(^|\/)\.gitattributes$/i.test(path)) continue;
+      if (hasControl(path)) return "cannot safely inspect an attributes path";
+      const file = git(["cat-file", "blob", `${rev}:${path}`]);
       if (!file.ok || filterAttribute(file.out)) return `${rev === "HEAD" ? "the clone's HEAD" : "the verified commit"} assigns a filter driver (filter=) in ${path}, which could rewrite checked-out files`;
     }
   }
   return null;
+}
+
+// Both the updater and install.ps1 must inspect the same files under the same git policy.
+// Refuse sparse or assume-unchanged entries: a clean status can otherwise hide a modified file.
+function checkoutProblem(git, clone, sha) {
+  const attributes = attributesProblem(git, clone, sha);
+  if (attributes) return attributes;
+  const tracked = git(["ls-files", "-v", "-z"]);
+  if (!tracked.ok || tracked.out.split("\0").some((entry) => entry && !entry.startsWith("H "))) return "git cannot verify all tracked files (unmerged, sparse or assume-unchanged entries)";
+  const status = git(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]);
+  if (!status.ok) return "git could not report this checkout's state";
+  return status.out ? (sha ? "the clone has local changes (not clean)" : "the checkout has uncommitted changes") : null;
+}
+
+// Explicit, local-only installer probe. No fetch, merge, state writes or background work.
+function checkoutState(clone) {
+  const git = gitRunner(clone, process.env, Date.now() + DEADLINE_MS);
+  try {
+    const top = git(["rev-parse", "--show-toplevel"]);
+    if (!top.ok || !sameFolder(top.out, clone)) return { problem: notTop };
+    const head = git(["rev-parse", "HEAD"]);
+    if (!head.ok || !SHA.test(head.out)) return { problem: "git could not report this checkout's commit" };
+    const problem = filterProblem(git) || checkoutProblem(git, clone);
+    return problem ? { problem } : { head: head.out };
+  } finally {
+    git.cleanup();
+  }
 }
 
 // Fetches upstream main into a private ref; the caller deletes the ref. Returns the ref or { error }.
@@ -293,13 +349,11 @@ const diverged = "the clone is not an ancestor of the verified commit (it has di
 function applyFastForward(git, sha, clone) {
   const branch = git(["symbolic-ref", "--short", "-q", "HEAD"]);
   if (!branch.ok || branch.out !== "main") return "the clone is not on branch main";
-  const status = git(["status", "--porcelain"]);
-  if (!status.ok || status.out) return "the clone has local changes (not clean)";
+  const problem = checkoutProblem(git, clone, sha);
+  if (problem) return problem;
   const head = git(["rev-parse", "HEAD"]);
   if (head.ok && head.out === sha) return "up to date";
   if (!git(["merge-base", "--is-ancestor", "HEAD", sha]).ok) return diverged;
-  const attributes = attributesProblem(git, clone, sha);
-  if (attributes) return attributes;
   // --no-overwrite-ignore: git refuses rather than replace an ignored file of the user's.
   const merged = git(["merge", "--ff-only", "--no-overwrite-ignore", sha]);
   if (!merged.ok) return `git refused the fast-forward: ${merged.err}`;
@@ -380,7 +434,11 @@ export async function runInstall({ home, revision, env = process.env, runGit, st
 }
 
 async function main() {
-  if (process.argv.includes("--install")) {
+  if (process.argv[2] === "--checkout-state") {
+    process.stdout.write(JSON.stringify(checkoutState(process.argv[3])));
+    return;
+  }
+  if (process.argv[2] === "--install") {
     const after = (flag) => { const at = process.argv.indexOf(flag); return at > 1 ? process.argv[at + 1] : undefined; };
     process.exit(await runInstall({ home: after("--home"), revision: after("--revision") }));
   }
