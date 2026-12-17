@@ -1,3 +1,5 @@
 {
+  // Claude Code writes this base, git-ignored, each time it loads the mod from a folder you own;
+  // before the first load an editor reports it missing. `claude plugin test` does not read it.
   "extends": "./.claude-plugin/types/tsconfig.json"
 }
