@@ -9,11 +9,13 @@
  * the percentage /usage shows). This script reads the last
  * of those lines and shows the percent and reset only when the period is
  * weekly and still open. It does not use the network and does not read a token.
+ * (Once a day it also starts a detached update worker after printing; see startUpdateWorker.)
  */
 
+import { spawn } from "node:child_process";
 import { closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
-import { homedir } from "node:os";
+import { createHash, randomBytes } from "node:crypto";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -615,6 +617,47 @@ export function loadWeekly(logPath, cachePath, nowMs = Date.now(), readCache = r
   return record;
 }
 
+const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Starts the auto-update worker (the Codex plugin's src/update.mjs, which sits in this clone)
+ * when the daily check is due, then goes on: it is detached and nothing here waits for it. The
+ * worker fast-forwards this clone to upstream main's newest commit whose checks all passed, and
+ * touches nothing else. Its state is one small file per clone in the temp folder (local disk, so a
+ * clone on a share is no slower). Silent on any doubt; CACHE_STATUSBAND_AUTO_UPDATE=0 turns it off.
+ */
+function startUpdateWorker() {
+  if (process.env.CACHE_STATUSBAND_AUTO_UPDATE === "0") return;
+  // a relative temp folder would point inside the open repository, as in absoluteSetting
+  const dir = tmpdir();
+  if (!dir || !isAbsolute(dir) || (process.platform === "win32" && !/^([a-zA-Z]:[\\/]|[\\/]{2}[^\\/])/.test(dir)) || !statSync(dir).isDirectory()) return;
+  const clone = dirname(dirname(realpathSync(fileURLToPath(import.meta.url))));
+  const worker = join(clone, "codex", "plugins", "cache-statusband-codex", "src", "update.mjs");
+  if (!statSync(worker).isFile()) return;
+  const state = join(dir, `cache-statusband-update-${createHash("sha256").update(clone).digest("hex").slice(0, 16)}.json`);
+  let last = null;
+  try {
+    // a missing file is due; anything that is not a regular file is not ours to read or replace
+    if (!statSync(state).isFile()) return;
+    last = JSON.parse(readFileSync(state, "utf8")).lastCheck;
+  } catch (err) {
+    // missing or corrupt: due (the worker rewrites it); unreadable: not, or every refresh would start a worker
+    if (err?.code !== "ENOENT" && !(err instanceof SyntaxError)) return;
+  }
+  const now = Date.now();
+  // the same rule as the worker's: a check dated in the future does not hold the throttle
+  if (typeof last === "number" && last <= now && now - last < UPDATE_INTERVAL_MS) return;
+  spawn(process.execPath, [worker, "--port", "grok", "--state", state, "--clone", clone], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    cwd: dir,
+    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" },
+  })
+    .on("error", () => {})
+    .unref();
+}
+
 function isDirectRun() {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -655,4 +698,9 @@ if (isDirectRun()) {
   }
   const line = render(payload, { weekly, columns: Number(process.env.COLUMNS) || null });
   if (line) process.stdout.write(`${line}\n`);
+  try {
+    startUpdateWorker();
+  } catch {
+    // an update that cannot start is never the status line's problem
+  }
 }

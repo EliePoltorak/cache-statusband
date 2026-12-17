@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { after, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   billingLogPath,
   cacheLabel,
@@ -28,6 +30,9 @@ import {
 
 // the shell running the suite may export COLUMNS; the spawned CLI must not fit itself to it
 delete process.env.COLUMNS;
+// no test may start the real auto-update worker against the real upstream; the update tests below
+// turn it on for their own spawned runs only
+process.env.CACHE_STATUSBAND_AUTO_UPDATE = "0";
 
 const full = {
   model: { id: "grok-4.7", display_name: "Grok 4.7" },
@@ -55,7 +60,7 @@ function tempDir(prefix) {
   return dir;
 }
 after(() => {
-  for (const dir of made) rmSync(dir, { recursive: true, force: true });
+  for (const dir of made) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 describe("formatTokens", () => {
@@ -972,5 +977,289 @@ describe("percentText", () => {
     assert.equal(percentText(100.04), ">100");
     assert.equal(percentText(100.05), "100.1");
     assert.equal(percentText(-0.04), null);
+  });
+});
+
+// ---- auto-update: the status line starts the worker; the worker fast-forwards the clone ----
+// The API is answered by the fetch preload; git reaches a local bare repo through
+// url.<file url>.insteadOf in a temp GIT_CONFIG_GLOBAL (allowed: what the worker trusts is the
+// API's commit id, and a commit id is the hash of its content).
+describe("auto-update", () => {
+  const repoRoot = join(import.meta.dirname, "..");
+  const pluginSrc = join(repoRoot, "codex", "plugins", "cache-statusband-codex");
+  const API = "https://api.github.com/repos/EliePoltorak/cache-statusband";
+  const REQUIRED = ["Claude plugin tests", "Codex and Grok on ubuntu-latest", "Codex and Grok on windows-latest"];
+  const runUrl = "https://github.com/EliePoltorak/cache-statusband/actions/runs/";
+  const checkRun = (id, name, conclusion = "success") => ({ id, name, status: conclusion ? "completed" : "in_progress", conclusion, app: { slug: "github-actions" }, details_url: `${runUrl}${id}/job/1` });
+  const greenRuns = () => REQUIRED.map((name, i) => checkRun(i + 1, name));
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Tests that assert nothing happened (no worker started) have no positive condition to poll for: one short wait, no longer than needed.
+  const settle = () => wait(500);
+
+  // The upstream (a bare repo with two commits) is built once; each test clones it.
+  let upstream;
+  function makeUpstream() {
+    const root = tempDir(join(tmpdir(), "csb-grok-upstream-"));
+    const up = join(root, "up.git");
+    const work = join(root, "work");
+    const config = join(root, "gitconfig");
+    writeFileSync(config, "[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n");
+    const git = (cwd, ...args) => {
+      const run = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
+      assert.equal(run.status, 0, `git ${args.join(" ")}: ${run.stderr}`);
+      return run.stdout.trim();
+    };
+    git(root, "init", "--bare", "up.git");
+    mkdirSync(join(work, "grok"), { recursive: true });
+    mkdirSync(join(work, "codex", "plugins"), { recursive: true });
+    cpSync(join(import.meta.dirname, "statusline.mjs"), join(work, "grok", "statusline.mjs"));
+    cpSync(join(pluginSrc, "src"), join(work, "codex", "plugins", "cache-statusband-codex", "src"), { recursive: true });
+    writeFileSync(join(work, "notes.txt"), "first\n");
+    git(work, "init");
+    git(work, "add", ".");
+    git(work, "commit", "-m", "one");
+    // The first commit is kept as the branch "base", where each test's clone starts.
+    git(work, "push", up, "HEAD:refs/heads/base");
+    // A second upstream commit: the status line of the new version prints a marker.
+    writeFileSync(join(work, "grok", "statusline.mjs"), `${readFileSync(join(work, "grok", "statusline.mjs"), "utf8")}\nprocess.stdout.write("UPDATED-MARKER\\n");\n`);
+    writeFileSync(join(work, "ignored.txt"), "upstream version\n");
+    git(work, "add", "grok/statusline.mjs", "ignored.txt");
+    git(work, "commit", "-m", "two");
+    git(work, "push", up, "main");
+    return { up, second: git(work, "rev-parse", "HEAD") };
+  }
+
+  function makeWorld() {
+    upstream ??= makeUpstream();
+    const root = tempDir(join(tmpdir(), "csb-grok-update-"));
+    const world = { root, second: upstream.second, tmp: join(root, "tmp"), clone: join(root, "clone"), fixture: join(root, "routes.json"), log: join(root, "fetch.log") };
+    mkdirSync(world.tmp);
+    world.config = join(root, "gitconfig");
+    writeFileSync(world.config, [
+      "[core]", "\tautocrlf = false", "[init]", "\tdefaultBranch = main", "[protocol \"file\"]", "\tallow = always",
+      `[url "${pathToFileURL(upstream.up.replace(/\.git$/, "")).href}"]`, "\tinsteadOf = https://github.com/EliePoltorak/cache-statusband", "",
+    ].join("\n"));
+    world.git = (cwd, ...args) => {
+      const run = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: world.config, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
+      assert.equal(run.status, 0, `git ${args.join(" ")}: ${run.stderr}`);
+      return run.stdout.trim();
+    };
+    // The clone starts at the first commit, one behind upstream main, on a branch named main.
+    world.git(root, "clone", "--branch", "base", upstream.up, "clone");
+    world.git(world.clone, "branch", "-m", "base", "main");
+    world.routes = (sha = world.second, runs = greenRuns()) => writeFileSync(world.fixture, JSON.stringify({
+      [`${API}/commits/main`]: { body: { sha } },
+      [`${API}/commits/${sha}/check-runs?per_page=100`]: { body: { total_count: runs.length, check_runs: runs } },
+    }));
+    // A private copy of upstream with one more commit (and the API naming it), for a test that needs the verified commit to differ.
+    world.upstreamWith = (file, text) => {
+      const copy = join(root, "copy.git");
+      const work = join(root, "copy-work");
+      world.git(root, "clone", "--bare", upstream.up, copy);
+      world.git(root, "clone", copy, work);
+      mkdirSync(dirname(join(work, file)), { recursive: true });
+      writeFileSync(join(work, file), text);
+      world.git(work, "add", ".");
+      world.git(work, "commit", "-m", "three");
+      world.git(work, "push", "origin", "main");
+      writeFileSync(world.config, readFileSync(world.config, "utf8").replace(pathToFileURL(upstream.up.replace(/\.git$/, "")).href, pathToFileURL(copy.replace(/\.git$/, "")).href));
+      world.routes(world.git(work, "rev-parse", "HEAD"));
+    };
+    world.routes();
+    world.head = () => world.git(world.clone, "rev-parse", "HEAD");
+    world.requests = () => (existsSync(world.log) ? readFileSync(world.log, "utf8").trim().split("\n").filter(Boolean) : []);
+    world.stateFiles = () => readdirSync(world.tmp).filter((name) => /^cache-statusband-update-[0-9a-f]{16}\.json$/.test(name));
+    world.state = () => {
+      const [name] = world.stateFiles();
+      try {
+        return name ? JSON.parse(readFileSync(join(world.tmp, name), "utf8")) : null;
+      } catch {
+        return null;
+      }
+    };
+    world.status = (env = {}, input = full) => {
+      const childEnv = {
+        ...process.env,
+        CSB_BILLING_LOG: "",
+        TEMP: world.tmp, TMP: world.tmp, TMPDIR: world.tmp,
+        GIT_CONFIG_GLOBAL: world.config,
+        NODE_OPTIONS: `--import ${pathToFileURL(join(pluginSrc, "fixtures", "fetch-preload.mjs")).href}`,
+        CSB_FETCH_FIXTURE: world.fixture,
+        CSB_FETCH_LOG: world.log,
+      };
+      delete childEnv.CACHE_STATUSBAND_AUTO_UPDATE;
+      const started = Date.now();
+      const run = spawnSync(process.execPath, [join(world.clone, "grok", "statusline.mjs")], { cwd: world.clone, env: { ...childEnv, ...env }, input: JSON.stringify(input), encoding: "utf8" });
+      return { ...run, ms: Date.now() - started };
+    };
+    // The worker runs on after the status line has printed; it is finished when it has recorded a
+    // result other than "started" and let go of its lock.
+    world.finished = async () => {
+      const end = Date.now() + 20_000;
+      for (;;) {
+        const state = world.state();
+        if (state && state.result && state.result !== "started" && !readdirSync(world.tmp).some((name) => name.endsWith(".lock"))) return state;
+        assert.ok(Date.now() < end, "the worker never finished");
+        await wait(50);
+      }
+    };
+    return world;
+  }
+
+  it("journey: the line prints as usual, the clone fast-forwards, and the next run is the new version", async () => {
+    const world = makeWorld();
+    const first = world.status();
+    assert.equal(first.status, 0);
+    assert.match(first.stdout, /Ctx 29%/);
+    assert.doesNotMatch(first.stdout, /UPDATED-MARKER/);
+    assert.equal(first.stderr, "");
+    const state = await world.finished();
+    assert.equal(state.result, "updated");
+    assert.equal(state.verified, world.second);
+    assert.equal(world.head(), world.second);
+    assert.deepEqual(world.requests(), [`${API}/commits/main`, `${API}/commits/${world.second}/check-runs?per_page=100`]);
+    // no private ref and no stray file is left in the clone
+    assert.equal(world.git(world.clone, "for-each-ref", "refs/cache-statusband"), "");
+    assert.equal(world.git(world.clone, "status", "--porcelain"), "");
+    const next = world.status();
+    assert.match(next.stdout, /UPDATED-MARKER/);
+    // within the day the next runs start no worker
+    await settle();
+    assert.equal(world.requests().length, 2);
+  });
+
+  const refusals = [
+    ["the commit git fetched is not the one the API named", (w) => w.routes("d".repeat(40)), /sha|differ|mismatch/i],
+    ["a required check failed", (w) => w.routes(w.second, [...greenRuns().slice(1), checkRun(9, REQUIRED[0], "failure")]), /check/i],
+    ["the tip's checks are still running", (w) => w.routes(w.second, [...greenRuns().slice(1), checkRun(9, REQUIRED[0], null)]), /check/i],
+    ["the API cannot be reached", (w) => writeFileSync(w.fixture, "{}"), /./],
+    ["the clone has a changed tracked file", (w) => writeFileSync(join(w.clone, "notes.txt"), "edited\n"), /dirty|clean|changes/i],
+    ["the clone has an untracked file", (w) => writeFileSync(join(w.clone, "new.txt"), "x\n"), /dirty|clean|changes/i],
+    ["the clone has a commit upstream does not have", (w) => { writeFileSync(join(w.clone, "local.txt"), "x\n"); w.git(w.clone, "add", "local.txt"); w.git(w.clone, "commit", "-m", "local"); }, /ancestor|diverged|fast-forward/i],
+    ["the clone is not on main", (w) => w.git(w.clone, "checkout", "-q", "-b", "other"), /branch/i],
+    ["the clone's own config defines a filter driver", (w) => w.git(w.clone, "config", "--local", "filter.x.smudge", "cat"), /filter/i],
+    ["the clone's info/attributes assigns a filter", (w) => appendFileSync(join(w.clone, ".git", "info", "attributes"), "notes.txt filter=x\n"), /info\/attributes.*filter/],
+    ["the verified commit's .gitattributes assigns a filter", (w) => w.upstreamWith(".gitattributes", "*.txt filter=x\n"), /verified commit.*filter.*\.gitattributes/],
+    ["a nested .gitattributes of the verified commit sets a filter", (w) => w.upstreamWith("a/b/.gitattributes", "*.txt filter\n"), /a\/b\/\.gitattributes/],
+    ["an ignored file in the clone would be overwritten", (w) => { appendFileSync(join(w.clone, ".git", "info", "exclude"), "ignored.txt\n"); writeFileSync(join(w.clone, "ignored.txt"), "mine\n"); }, /refused/],
+  ];
+  for (const [title, arrange, reason] of refusals) {
+    it(`refuses and changes nothing: ${title}`, async () => {
+      const world = makeWorld();
+      arrange(world);
+      const before = world.head();
+      const line = world.status();
+      assert.equal(line.status, 0);
+      assert.match(line.stdout, /Ctx 29%/);
+      const state = await world.finished();
+      assert.notEqual(state.result, "updated");
+      assert.match(state.result, reason);
+      assert.equal(world.head(), before);
+      assert.equal(world.git(world.clone, "for-each-ref", "refs/cache-statusband"), "");
+      if (title.includes("ignored")) assert.equal(readFileSync(join(world.clone, "ignored.txt"), "utf8"), "mine\n");
+      if (title.includes("changed tracked")) assert.equal(readFileSync(join(world.clone, "notes.txt"), "utf8"), "edited\n");
+    });
+  }
+
+  it("a replace ref for the verified commit does not change what the clone ends up with", async () => {
+    const world = makeWorld();
+    // A look-alike of the second commit with other content, put in its place by a replace ref.
+    world.git(world.clone, "checkout", "-q", "-b", "fake");
+    writeFileSync(join(world.clone, "grok", "statusline.mjs"), "process.stdout.write('REPLACED\\n');\n");
+    writeFileSync(join(world.clone, "ignored.txt"), "replaced\n");
+    world.git(world.clone, "add", ".");
+    world.git(world.clone, "commit", "-m", "fake");
+    const fake = world.head();
+    world.git(world.clone, "checkout", "-q", "main");
+    world.git(world.clone, "fetch", "origin", "main");
+    world.git(world.clone, "replace", world.second, fake);
+    world.status();
+    const state = await world.finished();
+    assert.equal(state.result, "updated");
+    assert.equal(world.head(), world.second);
+    const real = world.git(world.root, "--git-dir", upstream.up, "show", `${world.second}:ignored.txt`);
+    assert.equal(readFileSync(join(world.clone, "ignored.txt"), "utf8").trim(), real);
+    assert.match(readFileSync(join(world.clone, "grok", "statusline.mjs"), "utf8"), /UPDATED-MARKER/);
+  });
+
+  it("the user's global git config and global attributes naming a filter do not run it: the update still applies", async () => {
+    const world = makeWorld();
+    const attributes = join(world.root, "global-attributes");
+    writeFileSync(attributes, "ignored.txt filter=x\n");
+    appendFileSync(world.config, `[filter "x"]\n\tsmudge = echo FILTERED\n[core]\n\tattributesFile = ${attributes.replaceAll("\\", "/")}\n`);
+    world.status();
+    const state = await world.finished();
+    assert.equal(state.result, "updated");
+    assert.equal(world.head(), world.second);
+    assert.equal(readFileSync(join(world.clone, "ignored.txt"), "utf8"), world.git(world.root, "--git-dir", upstream.up, "show", `${world.second}:ignored.txt`) + "\n");
+  });
+
+  it("the opt-out CACHE_STATUSBAND_AUTO_UPDATE=0 starts no worker", async () => {
+    const world = makeWorld();
+    const run = world.status({ CACHE_STATUSBAND_AUTO_UPDATE: "0" });
+    assert.match(run.stdout, /Ctx 29%/);
+    await settle();
+    assert.deepEqual(world.stateFiles(), []);
+    assert.deepEqual(world.requests(), []);
+  });
+
+  it("a check under a day old starts no worker, and one over a day old does", async () => {
+    const world = makeWorld();
+    world.status();
+    await world.finished();
+    const [name] = world.stateFiles();
+    const file = join(world.tmp, name);
+    world.routes("d".repeat(40));
+    const count = world.requests().length;
+    world.status();
+    await settle();
+    assert.equal(world.requests().length, count);
+    writeFileSync(file, JSON.stringify({ ...world.state(), lastCheck: Date.now() - 25 * 3600 * 1000 }));
+    world.status();
+    const end = Date.now() + 15_000;
+    while (world.requests().length === count && Date.now() < end) await wait(50);
+    assert.ok(world.requests().length > count);
+    await world.finished();
+  });
+
+  it("a corrupt state file counts as due, and the worker replaces it", async () => {
+    const world = makeWorld();
+    const clone = realpathSync(world.clone);
+    const name = `cache-statusband-update-${createHash("sha256").update(clone).digest("hex").slice(0, 16)}.json`;
+    writeFileSync(join(world.tmp, name), "{not json");
+    world.status();
+    const state = await world.finished();
+    assert.equal(typeof state.lastCheck, "number");
+    assert.ok(world.requests().length > 0);
+  });
+
+  it("an unusable temp folder still prints the line within its budget and starts no worker", async () => {
+    const world = makeWorld();
+    const gone = join(world.root, "no-such-folder");
+    const run = world.status({ TEMP: gone, TMP: gone, TMPDIR: gone });
+    assert.equal(run.status, 0);
+    assert.match(run.stdout, /Ctx 29%/);
+    assert.ok(run.ms < 3_000, `took ${run.ms}ms`);
+    await settle();
+    assert.deepEqual(world.requests(), []);
+  });
+
+  it("a relative temp folder is ignored, like every other relative path setting", async () => {
+    const world = makeWorld();
+    const run = world.status({ TEMP: "tmp-relative", TMP: "tmp-relative", TMPDIR: "tmp-relative" });
+    assert.match(run.stdout, /Ctx 29%/);
+    await settle();
+    assert.deepEqual(world.requests(), []);
+    assert.equal(existsSync(join(world.clone, "tmp-relative")), false);
+  });
+
+  it("a status line with no worker beside it (a copy of statusline.mjs alone) just prints", () => {
+    const dir = tempDir(join(tmpdir(), "csb-lone-"));
+    mkdirSync(join(dir, "grok"));
+    cpSync(join(import.meta.dirname, "statusline.mjs"), join(dir, "grok", "statusline.mjs"));
+    const run = spawnSync(process.execPath, [join(dir, "grok", "statusline.mjs")], { cwd: dir, env: { ...process.env, CSB_BILLING_LOG: "", CACHE_STATUSBAND_AUTO_UPDATE: "1", TEMP: dir, TMP: dir, TMPDIR: dir }, input: JSON.stringify(full), encoding: "utf8" });
+    assert.equal(run.status, 0);
+    assert.match(run.stdout, /Ctx 29%/);
+    assert.equal(run.stderr, "");
   });
 });

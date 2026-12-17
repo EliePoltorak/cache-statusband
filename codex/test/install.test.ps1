@@ -105,7 +105,7 @@ status_line_use_colors = false
   $settingsFolder = Join-Path $freshHome "cache-statusband-codex"
   $replaced = Get-Content -LiteralPath (Join-Path $settingsFolder "settings.json") -Raw | ConvertFrom-Json
   if ($replaced.seatFile -ne (Join-Path $seatDirectory "second-seat.txt")) { throw "A second install did not replace settings.json" }
-  $leftovers = @(Get-ChildItem -LiteralPath $settingsFolder -Force -File | Where-Object { $_.Name -ne "settings.json" })
+  $leftovers = @(Get-ChildItem -LiteralPath $settingsFolder -Force -File | Where-Object { $_.Name -notin @("settings.json", "update.json") })
   if ($leftovers.Count -ne 0) { throw "The settings.json update left a temporary file behind: $($leftovers.Name -join ', ')" }
 
   # A relative -CodexHome follows the PowerShell location too: the Codex and Node
@@ -511,7 +511,7 @@ exit /b 0
       if (Test-Path -LiteralPath $seatSettingsPath) { throw "A settings.json that did not exist before the failed install was left behind" }
       if (-not ($seatWarnings | Where-Object { "$_" -match "settings.json did not exist before the install" })) { throw "No warning said the new settings.json was removed: $($seatWarnings -join ' | ')" }
     }
-    if (@(Get-ChildItem -LiteralPath (Join-Path $seatRestoreHome "cache-statusband-codex") -Force -File | Where-Object { $_.Name -ne "settings.json" }).Count -ne 0) { throw "A temporary file was left beside settings.json" }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $seatRestoreHome "cache-statusband-codex") -Force -File | Where-Object { $_.Name -notin @("settings.json", "update.json") }).Count -ne 0) { throw "A temporary file was left beside settings.json" }
   }
 
   # settings.json is written before Codex's configuration is touched: when that write fails
@@ -1200,11 +1200,307 @@ exit /b 0
     $env:PATH = $previousPath
     Remove-Item Env:FAKE_STATE, Env:FAKE_LIVE, Env:FAKE_ONCE -ErrorAction SilentlyContinue
   }
+  # ---- auto-update: update.json, -ExpectRevision and the notice's command, with the real installer ----
+  # A temporary upstream and clone stand in for the
+  # repository; no test touches the real upstream or a real Codex home. The clone's path holds a space; the
+  # Codex home's holds a space and an apostrophe (an apostrophe in the clone's own path is refused by the
+  # installer already: Codex then writes the marketplace source as a TOML multi-line string).
+  function Invoke-TestGit([string]$Folder, [string[]]$Arguments) {
+    $out = & git -C $Folder -c user.name=test -c user.email=test@example.invalid -c core.autocrlf=false @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "git $($Arguments -join ' ') failed: $out" }
+    return (($out | Out-String).Trim())
+  }
+  function New-UpdateWorld([string]$Name) {
+    $world = @{ Root = Join-Path $testHome $Name }
+    $world.Bare = Join-Path $world.Root "up.git"
+    $world.Work = Join-Path $world.Root "work"
+    $world.Clone = Join-Path $world.Root "a clone"
+    New-Item -ItemType Directory -Path $world.Root, $world.Work | Out-Null
+    Invoke-TestGit $world.Root @("init", "--bare", "-b", "main", $world.Bare) | Out-Null
+    Invoke-TestGit $world.Work @("init", "-b", "main") | Out-Null
+    Copy-Item -LiteralPath $root -Destination (Join-Path $world.Work "codex") -Recurse
+    Invoke-TestGit $world.Work @("add", ".") | Out-Null
+    Invoke-TestGit $world.Work @("commit", "-m", "one") | Out-Null
+    Invoke-TestGit $world.Work @("push", $world.Bare, "main") | Out-Null
+    Invoke-TestGit $world.Root @("clone", $world.Bare, $world.Clone) | Out-Null
+    $world.First = Invoke-TestGit $world.Clone @("rev-parse", "HEAD")
+    $world.Installer = Join-Path $world.Clone "codex\install.ps1"
+    return $world
+  }
+  function Add-UpstreamCommit($World, [string]$File) {
+    $path = Join-Path $World.Work $File
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    [IO.File]::WriteAllText($path, [guid]::NewGuid().ToString())
+    Invoke-TestGit $World.Work @("add", ".") | Out-Null
+    Invoke-TestGit $World.Work @("commit", "-m", "next") | Out-Null
+    Invoke-TestGit $World.Work @("push", $World.Bare, "main") | Out-Null
+    return (Invoke-TestGit $World.Work @("rev-parse", "HEAD"))
+  }
+  function Get-UpdateJson([string]$CodexHomePath) {
+    $path = Join-Path $CodexHomePath "cache-statusband-codex\update.json"
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json)
+  }
+
+  $uw = New-UpdateWorld "update-world"
+  $uHome = Join-Path $testHome "update-home"
+  & $uw.Installer -CodexHome $uHome -SkipCliLink 3>$null | Out-Null
+  $written = Get-UpdateJson $uHome
+  if ($null -eq $written) { throw "A clean git checkout did not get an update.json" }
+  if ($written.version -ne 1 -or $written.clone -ne $uw.Clone -or $written.installed -ne $uw.First -or $written.cliLink -ne $false) {
+    throw "update.json is wrong for a -SkipCliLink install from a clean clone: $($written | ConvertTo-Json -Compress)"
+  }
+  if (@(Get-ChildItem -LiteralPath (Join-Path $uHome "cache-statusband-codex") -Force -File | Where-Object { $_.Name -like "*.tmp" }).Count -ne 0) { throw "update.json left a temporary file behind" }
+
+  # Without -SkipCliLink the file says the terminal link is kept (npm is faked, as in the link tests).
+  $linkHome = Join-Path $testHome "update-link-home"
+  function global:npm {
+    if ($args[0] -eq "root") { $global:LASTEXITCODE = 0; return (Join-Path $env:TEMP "no-global-root") }
+    $global:LASTEXITCODE = 0
+  }
+  try {
+    & $uw.Installer -CodexHome $linkHome 3>$null | Out-Null
+  } finally {
+    Remove-Item -Path Function:npm -ErrorAction SilentlyContinue
+  }
+  if ((Get-UpdateJson $linkHome).cliLink -ne $true) { throw "update.json did not record that the terminal command link is kept" }
+
+  # -ExpectRevision: a short id, another commit, and a dirty clone are each refused before anything is
+  # changed (the Codex home is not even created); the clean clone at that commit installs.
+  $expectHome = Join-Path $testHome "update-expect-home"
+  foreach ($case in @(
+    @{ Name = "a short id"; Revision = $uw.First.Substring(0, 7); Pattern = "40-character" },
+    @{ Name = "another commit"; Revision = ("0" * 40); Pattern = "checkout is at" }
+  )) {
+    $refusal = ""
+    try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $case.Revision 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+    if ($refusal -notmatch $case.Pattern -or $refusal -notmatch "Nothing was changed|nothing was changed") { throw "-ExpectRevision with $($case.Name) was not refused cleanly: $refusal" }
+    if (Test-Path -LiteralPath $expectHome) { throw "-ExpectRevision with $($case.Name) still changed the Codex home" }
+  }
+  # A direct install must not compete with a Grok worker or a different install holding the checkout.
+  $guardFile = Join-Path $uw.Clone ".git\cache-statusband-checkout.lock"
+  $otherToken = [guid]::NewGuid().ToString()
+  [IO.File]::WriteAllText($guardFile, $otherToken)
+  try {
+    $refusal = ""
+    try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+    if ($refusal -notmatch "Cannot lock the checkout" -or (Test-Path -LiteralPath $expectHome) -or [IO.File]::ReadAllText($guardFile) -ne $otherToken) {
+      throw "The installer did not respect the other process's checkout lock: $refusal"
+    }
+    $refusal = ""
+    try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First -CheckoutGuardToken ([guid]::NewGuid().ToString()) 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+    if ($refusal -notmatch "lock is no longer valid" -or (Test-Path -LiteralPath $expectHome) -or [IO.File]::ReadAllText($guardFile) -ne $otherToken) {
+      throw "The installer did not check the launcher's lock token: $refusal"
+    }
+  } finally {
+    Remove-Item -LiteralPath $guardFile
+  }
+
+  # Both direct revision checking and notice registration must refuse an unsafe git filter.
+  Invoke-TestGit $uw.Clone @("config", "--local", "filter.test.clean", "cat") | Out-Null
+  try {
+    $refusal = ""
+    try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+    if ($refusal -notmatch "filter driver" -or (Test-Path -LiteralPath $expectHome)) { throw "A clone with a filter was not refused before registration: $refusal" }
+    $filterHome = Join-Path $testHome "filter-install"
+    $filterOutput = (& $uw.Installer -CodexHome $filterHome -SkipCliLink *>&1 | Out-String)
+    if ((Get-UpdateJson $filterHome) -or $filterOutput -notmatch "Update notices are off.*filter driver") { throw "An unsafe checkout was recorded for notices: $filterOutput" }
+  } finally {
+    Invoke-TestGit $uw.Clone @("config", "--local", "--unset", "filter.test.clean") | Out-Null
+  }
+  [IO.File]::WriteAllText((Join-Path $uw.Clone "stray.txt"), "x")
+  $refusal = ""
+  try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+  if ($refusal -notmatch "uncommitted changes" -or (Test-Path -LiteralPath $expectHome)) { throw "-ExpectRevision on a dirty clone was not refused before any change: $refusal" }
+
+  # The same dirty clone installs without -ExpectRevision, but then update.json is removed (never left stale),
+  # with one line saying notices are off.
+  $dirtyOutput = (& $uw.Installer -CodexHome $uHome -SkipCliLink *>&1 | Out-String)
+  if (Test-Path -LiteralPath (Join-Path $uHome "cache-statusband-codex\update.json")) { throw "A dirty clone left the earlier update.json in place" }
+  if ($dirtyOutput -notmatch "Update notices are off for this install: the checkout has uncommitted changes") { throw "A dirty clone's install did not say notices are off: $dirtyOutput" }
+  if ((Get-Content -LiteralPath (Join-Path $uHome "config.toml") -Raw) -notmatch '(?m)^hooks = true$') { throw "A dirty clone's install did not complete" }
+  Remove-Item -LiteralPath (Join-Path $uw.Clone "stray.txt")
+  & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First.ToUpperInvariant() 3>$null | Out-Null
+  if ((Get-UpdateJson $expectHome).installed -ne $uw.First) { throw "The clean clone at the expected commit did not install and record it" }
+  if (Test-Path -LiteralPath $guardFile) { throw "The direct install did not release its checkout lock" }
+
+  # A copied codex folder (no git checkout around it) installs as before and carries no update.json.
+  $plainRoot = Join-Path $testHome "plain-copy\codex"
+  New-Item -ItemType Directory -Path (Split-Path -Parent $plainRoot) | Out-Null
+  Copy-Item -LiteralPath $root -Destination $plainRoot -Recurse
+  $plainHome = Join-Path $testHome "plain-home"
+  New-Item -ItemType Directory -Path (Join-Path $plainHome "cache-statusband-codex") | Out-Null
+  [IO.File]::WriteAllText((Join-Path $plainHome "cache-statusband-codex\update.json"), "{}")
+  & (Join-Path $plainRoot "install.ps1") -CodexHome $plainHome -SkipCliLink 3>$null | Out-Null
+  if (Test-Path -LiteralPath (Join-Path $plainHome "cache-statusband-codex\update.json")) { throw "An install from a copied codex folder kept or wrote an update.json" }
+
+  # An update.json that is a symbolic link is removed as the link it is; what it points at is kept.
+  $linkedHome = Join-Path $testHome "plain-linked-home"
+  New-Item -ItemType Directory -Path (Join-Path $linkedHome "cache-statusband-codex") | Out-Null
+  $linkedTarget = Join-Path $testHome "plain-linked-target.json"
+  [IO.File]::WriteAllText($linkedTarget, "keep me")
+  $linkedPath = Join-Path $linkedHome "cache-statusband-codex\update.json"
+  $linkedMade = $true
+  try {
+    New-Item -ItemType SymbolicLink -Path $linkedPath -Target $linkedTarget -ErrorAction Stop | Out-Null
+  } catch {
+    $linkedMade = $false
+    Write-Host "SKIPPED the update.json symbolic-link test: a symbolic link cannot be created here ($($_.Exception.Message))"
+  }
+  if ($linkedMade) {
+    & (Join-Path $plainRoot "install.ps1") -CodexHome $linkedHome -SkipCliLink 3>$null | Out-Null
+    if ($null -ne (Get-Item -LiteralPath $linkedPath -Force -ErrorAction SilentlyContinue)) { throw "A symbolic-link update.json was not removed" }
+    if ([IO.File]::ReadAllText($linkedTarget) -ne "keep me") { throw "Removing a symbolic-link update.json changed or deleted its target" }
+  }
+
+  # A clean install over an update.json that is a symbolic link replaces the link with a regular file; the
+  # link's target is left alone (the write must not follow it).
+  $cleanLinkHome = Join-Path $testHome "clean-linked-home"
+  New-Item -ItemType Directory -Path (Join-Path $cleanLinkHome "cache-statusband-codex") | Out-Null
+  $cleanLinkTarget = Join-Path $testHome "clean-linked-target.json"
+  [IO.File]::WriteAllText($cleanLinkTarget, "keep me too")
+  $cleanLinkPath = Join-Path $cleanLinkHome "cache-statusband-codex\update.json"
+  $cleanLinkMade = $true
+  try {
+    New-Item -ItemType SymbolicLink -Path $cleanLinkPath -Target $cleanLinkTarget -ErrorAction Stop | Out-Null
+  } catch {
+    $cleanLinkMade = $false
+    Write-Host "SKIPPED the clean-install update.json symbolic-link test: a symbolic link cannot be created here ($($_.Exception.Message))"
+  }
+  if ($cleanLinkMade) {
+    & $uw.Installer -CodexHome $cleanLinkHome -SkipCliLink 3>$null | Out-Null
+    if ([IO.File]::ReadAllText($cleanLinkTarget) -ne "keep me too") { throw "A clean install wrote through a symbolic-link update.json into its target" }
+    if ($null -ne (Get-Item -LiteralPath $cleanLinkPath -Force).LinkType) { throw "A clean install left update.json a link" }
+    if ((Get-UpdateJson $cleanLinkHome).installed -ne $uw.First) { throw "A clean install over a symbolic-link update.json did not write the new content" }
+  }
+
+  # The journey, through the real hook and the real installer: the hook starts the worker, which records a
+  # verified newer commit (the API is answered by the fetch preload); the next session start shows the notice;
+  # the notice's exact command (a launcher that fast-forwards the clone to that commit, then runs its installer)
+  # installs it; the next start shows no notice. A clone that diverged after the check is refused by the same
+  # command, and upstream moving on after the check does not change which commit is installed.
+  $api = "https://api.github.com/repos/EliePoltorak/cache-statusband"
+  $preload = [Uri]::new((Join-Path $root "plugins\cache-statusband-codex\fixtures\fetch-preload.mjs"), [UriKind]::Absolute).AbsoluteUri
+  function Get-InstalledPlugin($Context) {
+    return (Get-ChildItem -LiteralPath (Join-Path $Context.Home "plugins\cache") -Recurse -Filter session-start.mjs | Select-Object -First 1 | ForEach-Object { Split-Path -Parent (Split-Path -Parent $_.FullName) })
+  }
+  # The shared checkout can advance (as Grok does) without replacing the hooks Codex registered.
+  $hookPath = "plugins\cache-statusband-codex\hooks\session-start.mjs"
+  $cachedHook = Join-Path (Get-InstalledPlugin @{ Home = $expectHome }) "hooks\session-start.mjs"
+  $originalHash = (Get-FileHash -LiteralPath $cachedHook).Hash
+  [IO.File]::AppendAllText((Join-Path $uw.Work "codex\$hookPath"), "`n// new hook revision`n")
+  $nextCommit = Add-UpstreamCommit $uw "shared-clone-update.txt"
+  Invoke-TestGit $uw.Clone @("fetch", "origin", "main") | Out-Null
+  Invoke-TestGit $uw.Clone @("merge", "--ff-only", $nextCommit) | Out-Null
+  if ((Get-FileHash -LiteralPath (Join-Path $uw.Clone "codex\$hookPath")).Hash -eq $originalHash) { throw "The shared checkout's hook did not advance" }
+  if ((Get-FileHash -LiteralPath $cachedHook).Hash -ne $originalHash -or (Get-UpdateJson $expectHome).installed -ne $uw.First) { throw "The shared checkout update changed the cached hook or recorded revision" }
+
+  function Invoke-JourneyHook($Context) {
+    $settings = @{
+      CODEX_HOME = $Context.Home
+      CODEX_BIN = (Join-Path $Context.Home "no-codex.exe")
+      NODE_OPTIONS = "--import $preload"
+      CSB_FETCH_FIXTURE = $Context.Routes
+      CSB_FETCH_LOG = (Join-Path $Context.World.Root "fetch.log")
+      CACHE_STATUSBAND_AUTO_UPDATE = $null
+    }
+    $saved = @{}
+    foreach ($name in $settings.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
+    # The hook writes UTF-8 (Codex reads it so); read it that way here too, or a typographic quote in the home path turns into mojibake.
+    $savedEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    try {
+      return (('{"hook_event_name":"SessionStart","source":"startup","session_id":"journey"}' | & node (Join-Path (Get-InstalledPlugin $Context) "hooks\session-start.mjs")) -join "")
+    } finally {
+      [Console]::OutputEncoding = $savedEncoding
+      foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+    }
+  }
+  # Installs the first commit, publishes a second, lets the hook's worker find it, and returns the notice's command.
+  function Start-Journey([string]$Name) {
+    $world = New-UpdateWorld $Name
+    $context = @{ World = $world; Home = (Join-Path $testHome "$Name it's it$([char]0x2019)s home"); Routes = (Join-Path $world.Root "routes.json") }
+    & $world.Installer -CodexHome $context.Home -SkipCliLink 3>$null | Out-Null
+    $context.Second = Add-UpstreamCommit $world "codex/plugins/cache-statusband-codex/UPDATED.txt"
+    $runs = @("Claude plugin tests", "Codex and Grok on ubuntu-latest", "Codex and Grok on windows-latest") | ForEach-Object -Begin { $id = 0 } -Process {
+      $id += 1
+      @{ id = $id; name = $_; status = "completed"; conclusion = "success"; app = @{ slug = "github-actions" }; details_url = "https://github.com/EliePoltorak/cache-statusband/actions/runs/$id/job/1" }
+    }
+    $routes = @{
+      "$api/commits/main" = @{ body = @{ sha = $context.Second } }
+      "$api/commits/$($context.Second)/check-runs?per_page=100" = @{ body = @{ total_count = 3; check_runs = @($runs) } }
+      "$api/compare/$($world.First)...$($context.Second)" = @{ body = @{ status = "ahead"; files = @(@{ filename = "codex/plugins/cache-statusband-codex/UPDATED.txt" }) } }
+    }
+    [IO.File]::WriteAllText($context.Routes, ($routes | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+    if ((Invoke-JourneyHook $context) -ne "{}") { throw "The first session start did not answer as before" }
+    $statePath = Join-Path $context.Home "cache-statusband-codex\update-state.json"
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    $recorded = $null
+    while ([DateTime]::UtcNow -lt $deadline -and -not $recorded) {
+      Start-Sleep -Milliseconds 200
+      if (Test-Path -LiteralPath $statePath) {
+        $candidate = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+        if ($candidate.result -and $candidate.result -ne "started") { $recorded = $candidate }
+      }
+    }
+    if (-not $recorded -or $recorded.pendingInstall -ne $context.Second) { throw "The worker did not record the verified commit as pending: $($recorded | ConvertTo-Json -Compress)" }
+    $notice = (Invoke-JourneyHook $context | ConvertFrom-Json).systemMessage
+    $match = [regex]::Match([string]$notice, '^cache-statusband: version (?<short>[0-9a-f]{7}) passed its checks\. Re-review hooks in /hooks after installing if prompted\. Install in PowerShell:\n(?<command>node .+)$')
+    if (-not $match.Success -or $match.Groups['short'].Value -ne $context.Second.Substring(0, 7)) { throw "The next session start did not show the notice for $($context.Second): $notice" }
+    $context.Command = $match.Groups['command'].Value
+    if ($context.Command -notmatch " --install --revision $($context.Second) --home " -or $context.Command -match 'SkipCliLink|git -C|pull') { throw "The notice's command is not the expected one: $($context.Command)" }
+    return $context
+  }
+  # Runs the notice's command. The launcher fetches upstream from its pinned URL, so the test points that URL
+  # at the world's local bare repo (insteadOf in a temp GIT_CONFIG_GLOBAL): nothing reaches the network.
+  function Invoke-NoticeCommand($Context) {
+    $gitConfig = Join-Path $Context.World.Root "launcher-gitconfig"
+    [IO.File]::WriteAllText($gitConfig, "[url `"$([Uri]::new($Context.World.Bare, [UriKind]::Absolute).AbsoluteUri)`"]`n`tinsteadOf = https://github.com/EliePoltorak/cache-statusband.git`n", [Text.UTF8Encoding]::new($false))
+    $saved = [Environment]::GetEnvironmentVariable("GIT_CONFIG_GLOBAL")
+    [Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $gitConfig)
+    try {
+      return (& pwsh -NoProfile -Command $Context.Command *>&1 | Out-String)
+    } finally {
+      [Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $saved)
+    }
+  }
+
+  # A clone that diverged after the check: the same command is refused, and nothing is installed or changed.
+  $moved = Start-Journey "journey-moved"
+  Invoke-TestGit $moved.World.Clone @("commit", "--allow-empty", "-m", "mine") | Out-Null
+  $localHead = Invoke-TestGit $moved.World.Clone @("rev-parse", "HEAD")
+  $movedOutput = Invoke-NoticeCommand $moved
+  $movedExit = $LASTEXITCODE
+  if ($movedExit -eq 0 -or $movedOutput -notmatch "diverged" -or $movedOutput -notmatch "Nothing was changed") { throw "A clone that diverged after the check was not refused: $movedOutput" }
+  if ((Invoke-TestGit $moved.World.Clone @("rev-parse", "HEAD")) -ne $localHead) { throw "A refused launcher moved the clone" }
+  if (Test-Path -LiteralPath (Join-Path (Get-InstalledPlugin $moved) "UPDATED.txt")) { throw "A refused install still changed the installed plugin" }
+  if ((Get-UpdateJson $moved.Home).installed -ne $moved.World.First) { throw "A refused install changed update.json" }
+
+  # The notice's exact command (Codex home with a space, an apostrophe and a typographic one) installs the verified commit, even
+  # though upstream main moved on after the check.
+  $journey = Start-Journey "journey-installs"
+  $newer = Add-UpstreamCommit $journey.World "newer-than-the-check.txt"
+  $installOutput = Invoke-NoticeCommand $journey
+  if ($LASTEXITCODE -ne 0) { throw "The notice's command failed: $installOutput" }
+  if ((Invoke-TestGit $journey.World.Clone @("rev-parse", "HEAD")) -ne $journey.Second -or $journey.Second -eq $newer) { throw "The notice's command did not move the clone to exactly the verified commit" }
+  if ((Get-UpdateJson $journey.Home).installed -ne $journey.Second) { throw "The notice's command did not record the installed commit" }
+  if (Test-Path -LiteralPath (Join-Path $journey.World.Clone ".git\cache-statusband-checkout.lock")) { throw "The launcher did not release its checkout lock" }
+  $sourcePlugin = Join-Path $journey.World.Clone "codex\plugins\cache-statusband-codex"
+  $installedPlugin = Get-InstalledPlugin $journey
+  foreach ($file in Get-ChildItem -LiteralPath $sourcePlugin -Recurse -File -Force) {
+    $relative = $file.FullName.Substring($sourcePlugin.Length).TrimStart('\', '/')
+    $copy = Join-Path $installedPlugin $relative
+    if (-not (Test-Path -LiteralPath $copy -PathType Leaf) -or (Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) { throw "The installed plugin does not match the commit's: $relative" }
+  }
+  if ((Invoke-JourneyHook $journey) -ne "{}") { throw "A session start after the install still showed a notice" }
+
   Write-Output "install_config_test=passed"
 } finally {
   if (Test-Path -LiteralPath $testHome) {
     $resolved = (Resolve-Path -LiteralPath $testHome).Path
     if ($resolved -ne $testHome) { throw "Unexpected test path: $resolved" }
+    # git writes its object files read-only, which Directory.Delete will not remove.
+    Get-ChildItem -LiteralPath $resolved -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object IsReadOnly | ForEach-Object { $_.IsReadOnly = $false }
     [IO.Directory]::Delete($resolved, $true)
   }
 }

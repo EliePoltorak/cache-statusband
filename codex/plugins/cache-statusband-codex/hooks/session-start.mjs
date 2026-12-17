@@ -1,11 +1,14 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { dirname } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { formatUsageLines } from "../src/format.mjs";
 import { defaultCodexHome, parseRollout } from "../src/rollouts.mjs";
 import { resumeMessage } from "../src/resume.mjs";
 import { getSessionIdentity, loadSessionState, mergeSavedContext } from "../src/session-state.mjs";
 import { usagePresentation } from "../src/settings.mjs";
+import { checkDue, codexPaths, noticeText, pendingInstall, readCodexConfig, readState } from "../src/update.mjs";
 import { captureUsageIdentity, disposeAllAppServers, getUsageSnapshot } from "../src/usage.mjs";
 
 // hooks.json gives SessionStart 15s; stay inside it so what is already built is emitted.
@@ -19,6 +22,34 @@ const READ_MARGIN_MS = 500;
 // deadline too. (performance.timeOrigin is the start of the process.)
 const PROCESS_STARTED_AT = performance.timeOrigin;
 
+// Starts the update worker, detached, on the installed plugin's own copy: it outlives this hook and
+// never delays it. Its output goes nowhere; what it learns is read from its state file.
+export function spawnUpdateWorker({ home }) {
+  const worker = fileURLToPath(new URL("../src/update.mjs", import.meta.url));
+  const child = spawn(process.execPath, [worker, "--port", "codex", "--home", home], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    cwd: dirname(worker),
+    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" },
+  });
+  child.on("error", () => {});
+  child.unref();
+}
+
+// Daily update check: starts the worker when one is due, and returns the notice when the last check
+// found a verified commit to install. update.json exists only for an install from a clean git checkout.
+async function updateStep(home, now, spawnWorker) {
+  if (!home || process.env.CACHE_STATUSBAND_AUTO_UPDATE === "0") return null;
+  const config = await readCodexConfig(home);
+  if (!config) return null;
+  const state = await readState(codexPaths(home).state);
+  if (checkDue(state, now)) await spawnWorker({ home });
+  // The check must have been made for this very install, and an install of the commit it names needs no notice.
+  const pending = pendingInstall(config, state);
+  return pending ? noticeText({ sha: pending, codexHome: home }) : null;
+}
+
 export async function handleSessionStart(input, {
   usageGetter = getUsageSnapshot,
   identityGetter = captureUsageIdentity,
@@ -28,6 +59,7 @@ export async function handleSessionStart(input, {
   now = Date.now(),
   deadlineMs = DEFAULT_DEADLINE_MS,
   startedAt = Date.now(),
+  updateSpawner = spawnUpdateWorker,
 } = {}) {
   const source = input?.source;
   // "clear" starts a fresh chat; it is handled like a startup (an existing record is kept).
@@ -95,16 +127,23 @@ export async function handleSessionStart(input, {
       usageMessages.push(...built);
     } catch {}
   })();
+  const updateMessages = [];
+  const updatePart = (async () => {
+    try {
+      const notice = await updateStep(home, now, updateSpawner);
+      if (notice) updateMessages.push(notice);
+    } catch {}
+  })();
   let timer;
   // The deadline counts from startedAt: the start of the hook process when run as the hook
   // (main passes it), otherwise the moment this function was called.
   const expired = new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, deadlineMs - (Date.now() - started))); });
   try {
-    await Promise.race([Promise.all([transcriptPart, usagePart]), expired]);
+    await Promise.race([Promise.all([transcriptPart, usagePart, updatePart]), expired]);
   } finally {
     clearTimeout(timer);
   }
-  messages.push(...resumeMessages.splice(0), ...usageMessages.splice(0));
+  messages.push(...resumeMessages.splice(0), ...usageMessages.splice(0), ...updateMessages.splice(0));
   return messages.length ? { systemMessage: messages.join(" ") } : {};
 }
 

@@ -4,7 +4,12 @@ param(
   [string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) ".codex" }),
   [string]$SeatFile,
   [switch]$SkipCliLink,
-  [switch]$KeepExistingFooter
+  [switch]$KeepExistingFooter,
+  # The commit this install must be of: the update notice names it, and the installer refuses
+  # (before any change) when the checkout is not clean at exactly that commit.
+  [string]$ExpectRevision,
+  # Internal: the notice launcher already owns the checkout guard and holds it until this exits.
+  [string]$CheckoutGuardToken
 )
 
 $ErrorActionPreference = "Stop"
@@ -527,6 +532,71 @@ if (-not (Test-Path -LiteralPath $pluginRoot -PathType Container)) {
   throw "Plugin folder not found: $pluginRoot"
 }
 
+# An explicit install trusts this checkout's own scripts. Both probes run the launcher's guarded
+# Git commands: the lock probe does not inspect files, so nothing reads a moving tree for status.
+$cloneRoot = Split-Path -Parent $repositoryRoot
+function Get-CheckoutProbe([string]$Probe) {
+  $node = Get-Command node -All -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq "Application" -and (-not $IsWindows -or $_.Source -match '\.exe$') } | Select-Object -First 1 -ExpandProperty Source
+  if (-not $node) { return @{ Problem = "node was not found on PATH" } }
+  $previousNoCurrentFolder = $env:NoDefaultCurrentDirectoryInExePath
+  try {
+    $env:NoDefaultCurrentDirectoryInExePath = "1"
+    $output = & $node (Join-Path $pluginRoot "src\update.mjs") $Probe $cloneRoot 2>$null
+    if ($LASTEXITCODE -eq 0) { return ($output | ConvertFrom-Json) }
+  } catch {
+    # A missing or unusable probe cannot certify a revision.
+  } finally {
+    $env:NoDefaultCurrentDirectoryInExePath = $previousNoCurrentFolder
+  }
+  return @{ Problem = "could not verify the checkout" }
+}
+
+function Test-CheckoutGuard([string]$Path, [string]$Token) {
+  try { return [IO.File]::ReadAllText($Path) -ceq $Token } catch { return $false }
+}
+
+if ($PSBoundParameters.ContainsKey("ExpectRevision") -and $ExpectRevision -notmatch '^[0-9a-fA-F]{40}$') {
+  throw "-ExpectRevision needs a full 40-character commit id, not '$ExpectRevision'. Nothing was changed."
+}
+$guardInfo = Get-CheckoutProbe "--checkout-lock"
+$guardPath = $guardInfo.GuardPath
+$ownedToken = $null
+try {
+  if ($PSBoundParameters.ContainsKey("CheckoutGuardToken")) {
+    if (-not $PSBoundParameters.ContainsKey("ExpectRevision") -or -not $guardPath -or $CheckoutGuardToken -cnotmatch '^[0-9a-f-]{36}$' -or -not (Test-CheckoutGuard $guardPath $CheckoutGuardToken)) {
+      throw "The update launcher's checkout lock is no longer valid. Nothing was changed."
+    }
+  } elseif ($guardPath) {
+    # Same exclusive-create rule as the launcher and Grok worker. Keep it until registration, the
+    # preferences and installed revision are settled, and any link work depending on the clone is done.
+    $token = [guid]::NewGuid().ToString()
+    try {
+      $lockFile = [IO.File]::Open($guardPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    } catch {
+      throw "Cannot lock the checkout at $guardPath. Another cache-statusband update or installation may be using it. Nothing was changed."
+    }
+    try {
+      try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($token)
+        $lockFile.Write($bytes, 0, $bytes.Length)
+      } finally {
+        $lockFile.Dispose()
+      }
+    } catch {
+      [IO.File]::Delete($guardPath)
+      throw
+    }
+    $ownedToken = $token
+  }
+  $sourceCheckout = if ($guardPath) { Get-CheckoutProbe "--checkout-state" } else { $guardInfo }
+  if ($PSBoundParameters.ContainsKey("ExpectRevision")) {
+    if ($sourceCheckout.Problem -or $sourceCheckout.Head -cnotmatch '^[0-9a-f]{40}$') {
+      $reason = if ($sourceCheckout.Problem) { $sourceCheckout.Problem } else { "the source commit could not be verified" }
+      throw "-ExpectRevision $ExpectRevision was given, but $reason, so nothing was changed."
+    }
+    if ($sourceCheckout.Head -ne $ExpectRevision.ToLowerInvariant()) { throw "-ExpectRevision $ExpectRevision was given, but this checkout is at $($sourceCheckout.Head), so nothing was changed. The checkout moved since the update was checked; wait for the next notice." }
+  }
+
 # Validate and resolve -SeatFile first: a bad value must fail before Codex's config is
 # touched or the plugin is registered, not after.
 $expandedSeatFile = $null
@@ -770,6 +840,38 @@ if ($KeepExistingFooter) {
 }
 Write-Host "The resume hook also runs in the Codex desktop app. Restart Codex to load the plugin."
 
+# update.json tells the SessionStart hook which checkout this install came from, so that it can offer
+# a verified newer commit. It is written only for a clean git checkout at the repository's top folder,
+# and removed otherwise (a stale one would name a commit that is no longer installed). Either way the
+# install itself has succeeded.
+$updatePath = Join-Path (Join-Path $CodexHome "cache-statusband-codex") "update.json"
+try {
+  # Record the source revision sampled under the checkout guard before registration, not a
+  # newly observed HEAD. A manual edit or Git command does not participate in the guard: if the
+  # final probe detects one, disable notices instead of labelling the installed bytes as its commit.
+  $problem = $sourceCheckout.Problem
+  if (-not $problem) {
+    $after = Get-CheckoutProbe "--checkout-state"
+    if ($after.Problem -or $sourceCheckout.Head -cnotmatch '^[0-9a-f]{40}$' -or $after.Head -cne $sourceCheckout.Head) {
+      $problem = "the source checkout changed during installation or could not be verified"
+    }
+  }
+  if ($problem) {
+    # The entry itself, by its literal path: a link is removed and its target kept (and a dangling link is found too).
+    if ($null -ne (Get-Item -LiteralPath $updatePath -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $updatePath -Force }
+    Write-Host "Update notices are off for this install: $problem."
+  } else {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $updatePath) | Out-Null
+    # Write-FileBytesAtomically writes through a link (right for the user's config files); this file is ours, so a link is replaced, never followed.
+    $existing = Get-Item -LiteralPath $updatePath -Force -ErrorAction SilentlyContinue
+    if ($existing -and $existing.LinkType) { Remove-Item -LiteralPath $updatePath -Force }
+    $updateText = (@{ version = 1; clone = $cloneRoot; installed = $sourceCheckout.Head; cliLink = (-not $SkipCliLink) } | ConvertTo-Json) + "`n"
+    Write-FileBytesAtomically $updatePath "update.json" ([Text.UTF8Encoding]::new($false).GetBytes($updateText))
+  }
+} catch {
+  Write-Warning "Could not update $updatePath ($($_.Exception.Message)); update notices may be wrong until the next install."
+}
+
 # The terminal command link comes last and is not part of the install proper: it cannot undo
 # anything above, and every failure in it is reported as only the link step failing.
 if (-not $SkipCliLink) {
@@ -829,5 +931,10 @@ if (-not $SkipCliLink) {
       if ($pushedLocation) { Pop-Location }
     }
     if ($linkExit -ne 0) { throw (& $linkFailure "npm link failed ($linkExit)") }
+  }
+}
+} finally { # checkout guard
+  if ($ownedToken -and (Test-CheckoutGuard $guardPath $ownedToken)) {
+    try { [IO.File]::Delete($guardPath) } catch { Write-Warning "Could not remove the checkout lock at $guardPath." }
   }
 }
