@@ -14,7 +14,11 @@ import { codexPaths, runInstall } from "../src/update.mjs";
 const script = fileURLToPath(new URL("../src/update.mjs", import.meta.url));
 const pwshOnPath = String(process.env.PATH ?? process.env.Path ?? "").split(delimiter).some((folder) => existsSync(join(folder, process.platform === "win32" ? "pwsh.exe" : "pwsh")));
 
-const stubInstaller = `$record = @{ args = @($args); head = (git -C $PSScriptRoot rev-parse HEAD) } | ConvertTo-Json -Compress
+const stubInstaller = `if ($env:CSB_COMPETITOR) {
+  & $env:CSB_NODE $env:CSB_COMPETITOR $env:CSB_CLONE $env:CSB_COMPETITOR_STATE $env:CSB_NEXT_SHA
+  if ($LASTEXITCODE -ne 0) { exit 99 }
+}
+$record = @{ args = @($args); head = (git -C $PSScriptRoot rev-parse HEAD) } | ConvertTo-Json -Compress
 Set-Content -LiteralPath $env:CSB_RECORD -Value $record
 exit ([int]$env:CSB_EXIT)
 `;
@@ -25,7 +29,7 @@ async function world(t, { cliLink = true } = {}) {
   const config = join(root, "gitconfig");
   const up = join(root, "up.git");
   await writeFile(config, `[url "${pathToFileURL(up).href}"]\n\tinsteadOf = https://github.com/EliePoltorak/cache-statusband.git\n`);
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid", CSB_RECORD: join(root, "record.json"), CSB_EXIT: "0" };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid", CSB_RECORD: join(root, "record.json"), CSB_EXIT: "0", CSB_COMPETITOR: "" };
   const git = (cwd, ...args) => {
     const run = spawnSync("git", args, { cwd, encoding: "utf8", env });
     assert.equal(run.status, 0, `git ${args.join(" ")}: ${run.stderr}`);
@@ -76,14 +80,50 @@ test("--install fast-forwards the clone to exactly the pending commit (not upstr
   assert.notEqual(w.pending, w.tip);
   const record = await w.record();
   assert.equal(record.head, w.pending, "the installer started only after the clone was at the pending commit");
-  assert.deepEqual(record.args, ["-KeepExistingFooter", "-ExpectRevision", w.pending, "-CodexHome", w.home]);
+  assert.deepEqual(record.args.slice(0, -1), ["-KeepExistingFooter", "-ExpectRevision", w.pending, "-CodexHome", w.home, "-CheckoutGuardToken"]);
+  assert.match(record.args.at(-1), /^[0-9a-f-]{36}$/);
+  assert.equal(existsSync(join(w.clone, ".git", "cache-statusband-checkout.lock")), false);
   assert.equal(w.git(w.clone, "for-each-ref", "refs/cache-statusband"), "", "the private ref is deleted");
 });
 
 test("--install passes -SkipCliLink when update.json says cliLink is false", needsPwsh, async (t) => {
   const w = await world(t, { cliLink: false });
   assert.equal((await w.install()).code, 0);
-  assert.deepEqual((await w.record()).args.slice(-3), ["-CodexHome", w.home, "-SkipCliLink"]);
+  assert.equal((await w.record()).args.at(-1), "-SkipCliLink");
+});
+
+test("a Grok worker cannot advance the shared clone during the pinned installer process, but can afterward", needsPwsh, async (t) => {
+  const w = await world(t);
+  // Start the same production worker while the inert installer has control. It verifies and fetches
+  // the newer upstream main using the local fixture, then must stop, not change HEAD out from under us.
+  const worker = join(w.root, "competitor.mjs");
+  const busyState = join(w.root, "busy.json");
+  const laterState = join(w.root, "later.json");
+  await writeFile(worker, `
+    import { API, REPO_RUNS, REQUIRED_CHECKS, runUpdate } from ${JSON.stringify(pathToFileURL(script).href)};
+    const [clone, statePath, sha] = process.argv.slice(2);
+    const runs = REQUIRED_CHECKS.map((name, id) => ({
+      name, id, app: { slug: "github-actions" }, details_url: REPO_RUNS + id,
+      status: "completed", conclusion: "success",
+    }));
+    const fetchImpl = async (url) => new Response(JSON.stringify(url === API + "/commits/main"
+      ? { sha } : { total_count: runs.length, check_runs: runs }));
+    if (!await runUpdate({ port: "grok", clone, statePath, fetchImpl })) process.exitCode = 1;
+  `);
+  const result = await w.install({
+    CSB_NODE: process.execPath, CSB_COMPETITOR: worker, CSB_COMPETITOR_STATE: busyState,
+    CSB_CLONE: w.clone, CSB_NEXT_SHA: w.tip,
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(w.head(), w.pending);
+  assert.equal((await w.record()).head, w.pending);
+  const competing = JSON.parse(await readFile(busyState, "utf8"));
+  assert.equal(competing.verified, w.tip);
+  assert.match(competing.result, /checkout is busy/);
+  const later = spawnSync(process.execPath, [worker, w.clone, laterState, w.tip], { env: w.env, encoding: "utf8" });
+  assert.equal(later.status, 0, later.stderr);
+  assert.equal(JSON.parse(await readFile(laterState, "utf8")).result, "updated");
+  assert.equal(w.head(), w.tip);
 });
 
 test("--install when the clone is already at the pending commit just starts the installer", needsPwsh, async (t) => {

@@ -9,8 +9,8 @@
 // The Grok side runs from the clone itself (anything the clone's git config could launch, the clone
 // already launches), so it fast-forwards that clone.
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { constants as osConstants, setPriority, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -320,12 +320,55 @@ function checkoutProblem(git, clone, sha) {
   return status.out ? (sha ? "the clone has local changes (not clean)" : "the checkout has uncommitted changes") : null;
 }
 
-// Explicit, local-only installer probe. No fetch, merge, state writes or background work.
-function checkoutState(clone) {
+// The lock is in this worktree's git directory, outside git status and shared by all aliases
+// of the checkout (including a linked worktree). Only its holder may remove it. It is not
+// age-reclaimed: an installer waiting on Codex may be slow but still reading the checkout.
+const checkoutBusy = "the checkout is busy with another cache-statusband update or installation";
+function checkoutGuardPath(git) {
+  const dir = git(["rev-parse", "--absolute-git-dir"]);
+  return dir.ok && absolute(dir.out) && !hasControl(dir.out) ? join(dir.out, "cache-statusband-checkout.lock") : null;
+}
+
+function acquireCheckoutGuard(git) {
+  const path = checkoutGuardPath(git);
+  if (!path) return { problem: "could not locate the checkout lock" };
+  const token = randomUUID();
+  let fd;
+  try {
+    fd = openSync(path, "wx", 0o600);
+  } catch (error) {
+    return { problem: error?.code === "EEXIST" ? checkoutBusy : "could not open the checkout lock" };
+  }
+  try {
+    try {
+      writeFileSync(fd, token, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    try { unlinkSync(path); } catch {}
+    return { problem: "could not write the checkout lock" };
+  }
+  return {
+    token,
+    release() {
+      try {
+        if (readFileSync(path, "utf8") === token) unlinkSync(path);
+      } catch {}
+    },
+  };
+}
+
+// Explicit, local-only installer probes. No fetch, merge, state writes or background work.
+function checkoutState(clone, lockOnly = false) {
   const git = gitRunner(clone, process.env, Date.now() + DEADLINE_MS);
   try {
     const top = git(["rev-parse", "--show-toplevel"]);
     if (!top.ok || !sameFolder(top.out, clone)) return { problem: notTop };
+    if (lockOnly) {
+      const guardPath = checkoutGuardPath(git);
+      return guardPath ? { guardPath } : { problem: "could not locate the checkout lock" };
+    }
     const head = git(["rev-parse", "HEAD"]);
     if (!head.ok || !SHA.test(head.out)) return { problem: "git could not report this checkout's commit" };
     const problem = filterProblem(git) || checkoutProblem(git, clone);
@@ -372,7 +415,13 @@ function fastForward({ clone, sha, git }) {
   const got = git(["rev-parse", "--verify", "--quiet", `${fetched.ref}^{commit}`]);
   git(["update-ref", "-d", fetched.ref]);
   if (!got.ok || got.out !== sha) return "the fetched commit differs from the sha the API reported (sha mismatch)";
-  return applyFastForward(git, sha, clone);
+  const guard = acquireCheckoutGuard(git);
+  if (guard.problem) return guard.problem;
+  try {
+    return applyFastForward(git, sha, clone);
+  } finally {
+    guard.release();
+  }
 }
 
 // ---- Codex: the user-invoked install launcher (node <plugin>/src/update.mjs --install --revision <sha> --home <home>) ----
@@ -406,6 +455,7 @@ export async function runInstall({ home, revision, env = process.env, runGit, st
   const pwsh = findOnPath(env, "pwsh", EXE_ENDING, files);
   if (!pwsh) return refuse("PowerShell (pwsh) was not found on PATH");
   const git = runGit ?? gitRunner(config.clone, env, Date.now() + DEADLINE_MS, files);
+  let guard;
   try {
     const top = git(["rev-parse", "--show-toplevel"]);
     if (!top.ok || !sameFolder(top.out, config.clone)) return refuse(notTop);
@@ -417,6 +467,8 @@ export async function runInstall({ home, revision, env = process.env, runGit, st
     const inMain = git(["merge-base", "--is-ancestor", sha, fetched.ref]).ok;
     git(["update-ref", "-d", fetched.ref]);
     if (!inMain) return refuse(`commit ${sha.slice(0, 7)} is not in upstream main's history`);
+    guard = acquireCheckoutGuard(git);
+    if (guard.problem) return refuse(guard.problem);
     const result = applyFastForward(git, sha, config.clone);
     if (result === diverged && git(["merge-base", "--is-ancestor", sha, "HEAD"]).ok) {
       // Grok moved the shared clone past the pending commit: not a divergence. Have the next start look again.
@@ -424,18 +476,21 @@ export async function runInstall({ home, revision, env = process.env, runGit, st
       return refuse(`the checkout is already at a newer commit (${git(["rev-parse", "HEAD"]).out.slice(0, 7)}); the next Codex start will offer it`);
     }
     if (result !== "updated" && result !== "up to date") return refuse(result);
+    // Keep the lock while PowerShell loads the verified installer and Codex copies the plugin.
+    // The child verifies the token against its own checkout's lock, not against a supplied path.
+    const args = ["-NoProfile", "-File", join(config.clone, "codex", "install.ps1"), "-KeepExistingFooter", "-ExpectRevision", sha, "-CodexHome", home, "-CheckoutGuardToken", guard.token];
+    if (!config.cliLink) args.push("-SkipCliLink");
+    const installer = spawnSync(pwsh, args, { stdio: "inherit", shell: false, env: { ...env, NoDefaultCurrentDirectoryInExePath: "1" } });
+    return installer.status ?? 1;
   } finally {
+    guard?.release?.();
     git.cleanup?.();
   }
-  const args = ["-NoProfile", "-File", join(config.clone, "codex", "install.ps1"), "-KeepExistingFooter", "-ExpectRevision", sha, "-CodexHome", home];
-  if (!config.cliLink) args.push("-SkipCliLink");
-  const installer = spawnSync(pwsh, args, { stdio: "inherit", shell: false, env: { ...env, NoDefaultCurrentDirectoryInExePath: "1" } });
-  return installer.status ?? 1;
 }
 
 async function main() {
-  if (process.argv[2] === "--checkout-state") {
-    process.stdout.write(JSON.stringify(checkoutState(process.argv[3])));
+  if (["--checkout-state", "--checkout-lock"].includes(process.argv[2])) {
+    process.stdout.write(JSON.stringify(checkoutState(process.argv[3], process.argv[2] === "--checkout-lock")));
     return;
   }
   if (process.argv[2] === "--install") {

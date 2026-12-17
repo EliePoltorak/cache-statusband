@@ -1277,6 +1277,25 @@ exit /b 0
     if ($refusal -notmatch $case.Pattern -or $refusal -notmatch "Nothing was changed|nothing was changed") { throw "-ExpectRevision with $($case.Name) was not refused cleanly: $refusal" }
     if (Test-Path -LiteralPath $expectHome) { throw "-ExpectRevision with $($case.Name) still changed the Codex home" }
   }
+  # A direct install must not compete with a Grok worker or a different install holding the checkout.
+  $guardFile = Join-Path $uw.Clone ".git\cache-statusband-checkout.lock"
+  $otherToken = [guid]::NewGuid().ToString()
+  [IO.File]::WriteAllText($guardFile, $otherToken)
+  try {
+    $refusal = ""
+    try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+    if ($refusal -notmatch "Cannot lock the checkout" -or (Test-Path -LiteralPath $expectHome) -or [IO.File]::ReadAllText($guardFile) -ne $otherToken) {
+      throw "The installer did not respect the other process's checkout lock: $refusal"
+    }
+    $refusal = ""
+    try { & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First -CheckoutGuardToken ([guid]::NewGuid().ToString()) 3>$null | Out-Null } catch { $refusal = $_.Exception.Message }
+    if ($refusal -notmatch "lock is no longer valid" -or (Test-Path -LiteralPath $expectHome) -or [IO.File]::ReadAllText($guardFile) -ne $otherToken) {
+      throw "The installer did not check the launcher's lock token: $refusal"
+    }
+  } finally {
+    Remove-Item -LiteralPath $guardFile
+  }
+
   # Both direct revision checking and notice registration must refuse an unsafe git filter.
   Invoke-TestGit $uw.Clone @("config", "--local", "filter.test.clean", "cat") | Out-Null
   try {
@@ -1303,6 +1322,7 @@ exit /b 0
   Remove-Item -LiteralPath (Join-Path $uw.Clone "stray.txt")
   & $uw.Installer -CodexHome $expectHome -SkipCliLink -ExpectRevision $uw.First.ToUpperInvariant() 3>$null | Out-Null
   if ((Get-UpdateJson $expectHome).installed -ne $uw.First) { throw "The clean clone at the expected commit did not install and record it" }
+  if (Test-Path -LiteralPath $guardFile) { throw "The direct install did not release its checkout lock" }
 
   # A copied codex folder (no git checkout around it) installs as before and carries no update.json.
   $plainRoot = Join-Path $testHome "plain-copy\codex"
@@ -1464,6 +1484,7 @@ exit /b 0
   if ($LASTEXITCODE -ne 0) { throw "The notice's command failed: $installOutput" }
   if ((Invoke-TestGit $journey.World.Clone @("rev-parse", "HEAD")) -ne $journey.Second -or $journey.Second -eq $newer) { throw "The notice's command did not move the clone to exactly the verified commit" }
   if ((Get-UpdateJson $journey.Home).installed -ne $journey.Second) { throw "The notice's command did not record the installed commit" }
+  if (Test-Path -LiteralPath (Join-Path $journey.World.Clone ".git\cache-statusband-checkout.lock")) { throw "The launcher did not release its checkout lock" }
   $sourcePlugin = Join-Path $journey.World.Clone "codex\plugins\cache-statusband-codex"
   $installedPlugin = Get-InstalledPlugin $journey
   foreach ($file in Get-ChildItem -LiteralPath $sourcePlugin -Recurse -File -Force) {
