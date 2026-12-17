@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { capFirst, formatAge, formatDuration, formatUsageLines } from "../src/format.mjs";
+import { defaultCodexHome } from "../src/rollouts.mjs";
 import { getSessionIdentity, saveSessionState } from "../src/session-state.mjs";
 import { usagePresentation } from "../src/settings.mjs";
 import {
@@ -70,6 +71,31 @@ test("shares one rate-limit read for at least five minutes", async (t) => {
   assert.match(stored, new RegExp(TEST_EMAIL.replace(".", "\\.")));
   assert.doesNotMatch(stored, /RateLimitResetCredit|account-id|fixture-private-value/);
   await assert.rejects(access(join(root, "cache-statusband-codex", `${cacheName}.tmp`)));
+});
+
+test("separate CODEX_HOME folders isolate same-email workspaces and their polling deadlines", async (t) => {
+  const now = Date.parse("2026-10-29T12:00:00.000Z");
+  const reads = [];
+  async function workspace(workspaceName, planType, availableCount) {
+    const env = { CODEX_HOME: await fixtureRoot(t) };
+    const codexHome = defaultCodexHome(env);
+    const account = { type: "chatgpt", email: TEST_EMAIL, workspaceName, planType };
+    const identity = await captureUsageIdentity(codexHome, { env, accountReader: async () => account });
+    const fetcher = async () => {
+      reads.push(workspaceName);
+      return { account, accountId: `fixture-${workspaceName}`, rateLimitResetCredits: { availableCount } };
+    };
+    return (at) => getUsageSnapshot({ codexHome, env, identity, fetcher, now: at });
+  }
+  const personal = await workspace("personal", "plus", 2);
+  const work = await workspace("work", "team", 5);
+  assert.equal((await personal(now)).source, "live");
+  assert.equal((await work(now + 1_000)).source, "live");
+  assert.equal((await personal(now + 2_000)).availableCount, 2);
+  assert.equal((await work(now + 2_000)).availableCount, 5);
+  assert.equal((await personal(now + MIN_POLL_INTERVAL_MS)).source, "live");
+  assert.equal((await work(now + MIN_POLL_INTERVAL_MS)).source, "cache");
+  assert.deepEqual(reads, ["personal", "work", "personal"]);
 });
 
 // A failed read's backoff starts when the failure arrives, so it runs a little past the
