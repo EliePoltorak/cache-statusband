@@ -1944,6 +1944,57 @@ test('a message shown in a failure toast is masked while recording', async ($, o
   }
 })
 
+test('the board masks waiting reasons and running tools only while recording', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock } = engine($, on, { label: 'A' }, kept)
+  const key = 'sk-' + 'ant-' + 'abcdefghijklmnopqrstuvwx'
+  const tool = `mcp__vault__${key}`
+  const peer = { ctx: 1000, updatedAt: await clock.now() }
+  kept.set('hb:waiting', { ...peer, id: 'waiting', label: 'peer one', state: 'waiting', waitingFor: `permission for ${tool}` })
+  kept.set('hb:working', { ...peer, id: 'working', label: 'peer two', state: 'working', tool })
+  const board = async () => JSON.stringify(await $.ui.render({ component: 'Pane', surface: 'terminal', requestId: 'cache-board', props: { bodyColumns: 100 } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(31000)
+  const visible = await board()
+  expect(visible).toContain(`needs you: permission for ${tool}`)
+  expect(visible).toContain(`running ${tool}`)
+  recordingOn = true
+  try {
+    await clock.advance(31000)
+    const masked = await board()
+    expect(masked).toContain('needs you: permission for mcp__vault__••••••••')
+    expect(masked).toContain('running mcp__vault__••••••••')
+    expect(masked).not.toContain(key.slice(0, 19))
+    expect((kept.get('hb:waiting') as { waitingFor: string }).waitingFor).toBe(`permission for ${tool}`)
+    expect((kept.get('hb:working') as { tool: string }).tool).toBe(tool)
+  } finally {
+    recordingOn = false
+  }
+})
+
+// what another session waits on (a tool's name) is masked in the waiting toast as its label is
+test('a sensitive-looking tool name in the waiting toast is masked while recording', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  recordingOn = true
+  try {
+    // the fake key is built at runtime: a whole key literal in source trips secret scanners on every copy of this file
+    const key = 'sk-' + 'ant-' + 'abcdefghijklmnopqrstuvwx'
+    const peer = { id: 'peer', label: 'peer chat', ctx: 1000, updatedAt: await clock.now(), state: 'working', waitingFor: '' }
+    kept.set('hb:peer', peer)
+    await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+    await clock.advance(31000)
+    kept.set('hb:peer', { ...peer, updatedAt: await clock.now(), state: 'waiting', waitingFor: `permission for mcp__vault__${key}` })
+    await clock.advance(31000)
+    await settle(clock, () => seen.toasts.some((t) => /is waiting on you/.test(t)))
+    const toast = seen.toasts.filter((t) => /is waiting on you/.test(t)).join(' ')
+    expect(toast).toContain('permission for')
+    expect(toast).not.toContain(key.slice(0, 19))
+  } finally {
+    recordingOn = false
+  }
+})
+
 // Only a lost message's first 200 characters are masked (the masker is slow on long text); the word the cut falls in is dropped
 async function maskedLostToast($: any, on: any, text: string) {
   const kept = new Map<string, unknown>()
