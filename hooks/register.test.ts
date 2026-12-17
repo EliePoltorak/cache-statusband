@@ -1944,6 +1944,34 @@ test('a message shown in a failure toast is masked while recording', async ($, o
   }
 })
 
+test('the board masks waiting reasons and running tools only while recording', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock } = engine($, on, { label: 'A' }, kept)
+  const key = 'sk-' + 'ant-' + 'abcdefghijklmnopqrstuvwx'
+  const tool = `mcp__vault__${key}`
+  const peer = { ctx: 1000, updatedAt: await clock.now() }
+  kept.set('hb:waiting', { ...peer, id: 'waiting', label: 'peer one', state: 'waiting', waitingFor: `permission for ${tool}` })
+  kept.set('hb:working', { ...peer, id: 'working', label: 'peer two', state: 'working', tool })
+  const board = async () => JSON.stringify(await $.ui.render({ component: 'Pane', surface: 'terminal', requestId: 'cache-board', props: { bodyColumns: 100 } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(31000)
+  const visible = await board()
+  expect(visible).toContain(`needs you: permission for ${tool}`)
+  expect(visible).toContain(`running ${tool}`)
+  recordingOn = true
+  try {
+    await clock.advance(31000)
+    const masked = await board()
+    expect(masked).toContain('needs you: permission for mcp__vault__••••••••')
+    expect(masked).toContain('running mcp__vault__••••••••')
+    expect(masked).not.toContain(key.slice(0, 19))
+    expect((kept.get('hb:waiting') as { waitingFor: string }).waitingFor).toBe(`permission for ${tool}`)
+    expect((kept.get('hb:working') as { tool: string }).tool).toBe(tool)
+  } finally {
+    recordingOn = false
+  }
+})
+
 // what another session waits on (a tool's name) is masked in the waiting toast as its label is
 test('a sensitive-looking tool name in the waiting toast is masked while recording', async ($, on) => {
   const kept = new Map<string, unknown>()
