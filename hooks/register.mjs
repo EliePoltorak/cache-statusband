@@ -272,7 +272,11 @@ function rotatedCold() {
 
 // A chat reopened in a new process misses its cache whatever the clock says (45 of 48 reopens
 // measured 2026-11-03, inside the hour too: the new process's system prompt differs). Its first
-// request settles it.
+// request settles it. We assume in-process /resume is cold too, but have no measured miss rate.
+// The 2026-12-13 local check of 29 typed resumes found no measurable samples: 28 candidate
+// transcripts were missing and one command had no later prompt. A different session's next prompt
+// alone cannot establish a same-process resume. Before treating it as warm, require at least 20
+// confirmed in-process samples with at least 90% of first-turn input read from cache (#10).
 function reopenedCold() {
   return !!S.lastActivity && S.reopenedAt > S.lastActivity
 }
