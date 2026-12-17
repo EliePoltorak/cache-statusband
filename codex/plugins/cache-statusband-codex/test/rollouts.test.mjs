@@ -1487,18 +1487,20 @@ test("both hooks run when started through a junction or link to the plugin folde
 // Codex 0.177 runs a hook's commandWindows as a PowerShell 7 command (pwsh.exe), with the opened project as the
 // working folder (seen live in a disposable Codex home, 2026-12-13). A quoted path alone is only a string there and is
 // printed, not run, so the command must call the launcher with `&`.
-test("Windows hook launchers run as Codex runs them: in PowerShell, from a plugin path with spaces, outside the project", { skip: process.platform !== "win32" }, async (t) => {
+test("Windows hook launchers run in PowerShell from a literal plugin path outside the project", { skip: process.platform !== "win32" }, async (t) => {
   const root = await fixtureRoot(t);
   const plugin = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const link = join(root, "linked plugin");
+  // Expanding this path as PowerShell source would interpret $HOME and the backtick escape.
+  const link = join(root, "linked $HOME `test plugin's folder");
   await symlink(plugin, link, "junction");
   const { hooks } = JSON.parse(await readFile(join(link, "hooks", "hooks.json"), "utf8"));
   // A non-executable in the project would break the launch if it were looked up there.
   await writeFile(join(root, "node.exe"), "");
   for (const kind of ["SessionStart", "Stop"]) {
-    const command = hooks[kind][0].hooks[0].commandWindows.replace("${PLUGIN_ROOT}", link);
+    // Codex both substitutes the placeholder and supplies PLUGIN_ROOT in the environment.
+    const command = hooks[kind][0].hooks[0].commandWindows.replaceAll("${PLUGIN_ROOT}", () => link);
     const stdout = execFileSync("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
-      cwd: root, env: { ...process.env, CODEX_HOME: root },
+      cwd: root, env: { ...process.env, CODEX_HOME: root, PLUGIN_ROOT: link },
       input: JSON.stringify({ source: "compact" }), encoding: "utf8", timeout: 20000,
     });
     assert.equal(stdout.trim(), "{}", `${kind} printed ${JSON.stringify(stdout.trim().slice(0, 200))}`);

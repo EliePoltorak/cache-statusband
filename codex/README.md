@@ -11,7 +11,7 @@ It does **not** pretend Codex exposes a custom footer renderer, a prompt-cache w
 ## Requirements
 
 - Codex CLI with plugin and hook support (tested with `codex-cli 0.169.0`).
-- Node.js 20 or newer on a trusted PATH. The Windows hooks switch to the system directory before looking for Node. Codex runs a hook's Windows command in PowerShell 7 with the opened project as the working folder (seen with codex-cli 0.177.1), so each hook calls its `.cmd` launcher with PowerShell's `&`. For the optional npm-linked command, use PowerShell from a trusted directory.
+- Node.js 20 or newer on a trusted PATH. The Windows hooks switch to the system directory before looking for Node. Codex runs a hook's Windows command in PowerShell 7 with the opened project as the working folder (seen with codex-cli 0.177.1), so each hook calls its `.cmd` launcher with PowerShell's `&`. The launcher path is built from the `PLUGIN_ROOT` environment variable, not pasted into the command, so dollar signs and backticks in the path stay literal. For the optional npm-linked command, use PowerShell from a trusted directory.
 - PowerShell 7.2 or later for the provided installer.
 
 ## Install on Windows
