@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       # `claude plugin test` runs every *.test.ts / *.test.tsx under the repo root; today that is
-      # only hooks/register.test.ts.
+      # hooks/register.test.ts and hooks/hold.test.ts.
       # No login or secret is needed (checked in a clean Linux container).
       - run: claude plugin test
 

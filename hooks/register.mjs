@@ -468,7 +468,10 @@ function compactThenSend($, e, unattended, from = '', logged = false) {
   // the chat this queue belongs to: a /clear before the timer fires hands it back, and this run must not take the next chat's
   const epoch = chatEpoch
   // a throw must not leave the queue set, or every later message would wait forever: send what is left as is
-  $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
+  // armed once the queue backup settles, not now: the hook is held until then, and a timer that fires while it still is makes the
+  // host refuse command.run ("called from a prompt.submit hook") and the resend, which put the message back in the box (maint-442, 2026-12-21)
+  const go = () => $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
+  msg.saved.then(go, go)
   return msg.saved.then(() => drop)
 }
 
@@ -541,6 +544,23 @@ function coldLog($, fields) {
 const COMPACT_DEADLINE = 10 * MIN
 const TIMED_OUT = Symbol('timed out')
 
+// The host refuses command.run while a prompt.submit hook is still held. A slow store write or a slow host can still leave one
+// held when this runs, so that one refusal is retried after a wait, never turned into a put-back; any other error throws at once.
+// shortcut: three retries (1 s, 3 s, 10 s); past that the message is sent as typed by the drain, and the log says compact-failed
+const HOOK_HELD = /prompt\.submit hook|host check/i
+async function compactRetry($) {
+  for (let i = 0; ; i++) {
+    try {
+      return await $.command.run({ command: 'compact', args: '' }) // async: a synchronous throw rejects here
+    } catch (err) {
+      const why = String((err && err.message) || err)
+      if (i >= 3 || !HOOK_HELD.test(why)) throw err
+      coldLog($, { action: 'compact-retry', attempt: i + 1, error: clip(why, 200) })
+      await new Promise((res) => $.clock.after([1000, 3000, 10000][i], () => res(0)))
+    }
+  }
+}
+
 async function runCompactThenSend($) {
   const unattended = pending.some((m) => m.logged)
   const epoch = chatEpoch
@@ -549,7 +569,7 @@ async function runCompactThenSend($) {
     compactRuns++
     compactLive = true
     // async, so a synchronous throw rejects here rather than skipping the reset below
-    const run = (async () => $.command.run({ command: 'compact', args: '' }))()
+    const run = compactRetry($)
     const gen = compactRuns
     // only the latest run's end clears the flag: an older one settling late must not
     const settled = () => {
@@ -593,7 +613,7 @@ async function runCompactThenSend($) {
   } catch (err) {
     if (epoch !== chatEpoch) return
     compactTriedAt = now
-    if (unattended) coldLog($, { action: 'compact-failed', error: clip(String((err && err.message) || err), 200) })
+    coldLog($, { action: 'compact-failed', error: clip(String((err && err.message) || err), 200) })
     $.ui.toast('Could not compact (' + clip(String((err && err.message) || err), 80) + '), so the message goes as typed.', { timeoutMs: 8000 })
   }
   // what waited during the compaction goes now, in order; anything arriving meanwhile joins the queue
