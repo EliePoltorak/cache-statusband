@@ -1245,13 +1245,14 @@ async function tick($) {
   now = await $.clock.now()
   try {
     await resumeStep($)
+    // each store step fails on its own, so a damaged store does not stop keep warm or the cold warning
     await refreshPlan($)
-    await loadSettings($) // /cache set in another session applies here too
+    await loadSettings($).catch(() => {}) // /cache set in another session applies here too
     await readRecording($)
-    await applyRemoteCommands($)
+    await applyRemoteCommands($).catch(() => {})
     await keepWarmStep($)
     await heartbeat($, true)
-    await readFleet($)
+    await readFleet($).catch(() => {})
     warnStep($)
   } finally {
     // a store lock held by another session must not freeze the band's clocks
@@ -1314,7 +1315,8 @@ export function register(on, options = {}) {
     S.cwd = await $.session.cwd()
     S.label = basename(S.cwd)
     S.model = await $.session.model()
-    await loadSettings($)
+    // a store that cannot be read (a damaged file, 2026-12-02) must not stop the start: past this line the surface is read
+    await loadSettings($).catch(() => {})
     await readRecording($)
     let surface = null
     try {
