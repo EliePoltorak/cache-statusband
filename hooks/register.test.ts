@@ -2280,7 +2280,7 @@ test("recovery puts only the current chat's saved messages in the box without se
 test('a store that cannot be read still gives the terminal its model, effort and seat, and keep warm still pings', SETUP, async ($, on) => {
   const broken = () => { throw new Error('Unexpected non-whitespace character after JSON') }
   const kept = { get: broken, set: broken, delete: broken, keys: broken } as never
-  const { clock } = engine($, on, { label: 'A' }, kept)
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
   let pings = 0
   on('model.fork', () => (pings++, { value: { text: 'ok', usage: usage({ cache_read_input_tokens: 300000 }) } }))
   on('turn.step', async function* () {
@@ -2300,4 +2300,9 @@ test('a store that cannot be read still gives the terminal its model, effort and
   await clock.advance(53 * 60000)
   await settle(clock, () => pings > 0)
   expect(pings).toBeGreaterThan(0)
+  // with keep warm off, the warning before the cache goes cold still comes
+  await $.command.run({ command: 'keepwarm', args: 'off' })
+  await clock.advance(56 * 60000)
+  await settle(clock, () => seen.toasts.some((x) => /cache goes cold in/.test(x)))
+  expect(seen.toasts.join(' ')).toMatch(/This session: 300k-token cache goes cold in/)
 })

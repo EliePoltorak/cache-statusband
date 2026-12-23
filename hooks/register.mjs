@@ -1252,7 +1252,8 @@ async function tick($) {
     await applyRemoteCommands($).catch(() => {})
     await keepWarmStep($)
     await heartbeat($, true)
-    await readFleet($).catch(() => {})
+    // this session is all a store that cannot be read leaves to warn about
+    await readFleet($).catch(() => { fleet = [{ ...myHeartbeat(), self: true }] })
     warnStep($)
   } finally {
     // a store lock held by another session must not freeze the band's clocks
