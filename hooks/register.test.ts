@@ -2275,3 +2275,34 @@ test("recovery puts only the current chat's saved messages in the box without se
   expect(kept.has('queued:sid-test:100:1')).toBe(false)
   expect(kept.has('queued:other:100:1')).toBe(true)
 })
+
+// the store's file was damaged on 2026-12-02: every read failed, the start stopped, and the terminal's band lost the model and effort
+test('a store that cannot be read still gives the terminal its model, effort and seat, and keep warm still pings', SETUP, async ($, on) => {
+  const broken = () => { throw new Error('Unexpected non-whitespace character after JSON') }
+  const kept = { get: broken, set: broken, delete: broken, keys: broken } as never
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  let pings = 0
+  on('model.fork', () => (pings++, { value: { text: 'ok', usage: usage({ cache_read_input_tokens: 300000 }) } }))
+  on('turn.step', async function* () {
+    return { answer: '', toolUses: [], usage: usage({ cache_read_input_tokens: 300000 }) }
+  })
+  on('turn.complete', () => ({ text: '' }))
+  on('session.usage', () => ({ value: { context: { tokens: 300000, window: 1000000 } } }))
+  await start($, 300000, clock)
+  const it = ($ as any).turn.step({ model: 'claude-opus-5-5', effort: 'high', messages: [] })
+  if (it && typeof it[Symbol.asyncIterator] === 'function') for await (const _ of it) void _
+  else await it
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't', reason: 'end_turn' } as never)
+  const band = JSON.stringify(await $.ui.render({ component: 'AbovePrompt', surface: 'terminal', props: { bodyColumns: 200 } } as never))
+  expect(band).toContain('Opus 5.5')
+  expect(band).toMatch(/high/i)
+  expect(band).toMatch(/seat A/i)
+  await clock.advance(53 * 60000)
+  await settle(clock, () => pings > 0)
+  expect(pings).toBeGreaterThan(0)
+  // with keep warm off, the warning before the cache goes cold still comes
+  await $.command.run({ command: 'keepwarm', args: 'off' })
+  await clock.advance(56 * 60000)
+  await settle(clock, () => seen.toasts.some((x) => /cache goes cold in/.test(x)))
+  expect(seen.toasts.join(' ')).toMatch(/This session: 300k-token cache goes cold in/)
+})
