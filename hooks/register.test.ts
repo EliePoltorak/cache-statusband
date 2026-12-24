@@ -15,7 +15,10 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
   if (kept) {
     // a store already holding what an earlier run of this mod wrote
     on('store.get', (_: unknown, e: any) => ({ value: kept.get(e.key) }))
-    on('store.set', (_: unknown, e: any) => (kept.set(e.key, e.value), { value: undefined }))
+    on('store.set', async (_: unknown, e: any) => {
+      if (slowSave && String(e.key).startsWith('queued')) await new Promise<void>((res) => (releaseSave = res))
+      return kept.set(e.key, e.value), { value: undefined }
+    })
     on('store.delete', (_: unknown, e: any) => (kept.delete(e.key), { value: undefined }))
     on('store.keys', () => ({ value: [...kept.keys()] }))
   } else mock.store(on)
@@ -33,6 +36,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
   on('fs.exists', (_: unknown, e: any) => ({ value: String(e.path ?? e).includes('.active') || (recordingOn && String(e.path ?? e).includes('recording.json')) || (String(e.path ?? e).split(String.fromCharCode(92)).join('/').endsWith('/.claude-shared/state') && !noStateDir) || (String(e.path ?? e).includes('cold-compact-log') && seen.log !== '') }))
   on('fs.read', (_: unknown, e: any) => ({ value: String(e.path ?? e).includes('cold-compact-log') ? seen.log : String(e.path ?? e).includes('recording.json') ? '{"on":true}' : seat.label }))
   on('command.run', (_: unknown, e: any) => {
+    if (e.command === 'compact' && hookOpen()) throw new Error('called from a prompt.submit hook')
     if (e.command === 'compact') seen.compacts++, seen.order.push('compact')
     if (e.command === 'compact' && failCompact) throw new Error('compactor down')
     if (e.command === 'compact' && hangCompact) return new Promise(() => {})
@@ -40,6 +44,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
     return { text: e.command === 'compact' ? compactOutput : '' }
   })
   on('prompt.submit', async (_: unknown, e: any) => {
+    if (e.origin?.kind === 'plugin' && hookOpen()) throw new Error('called from a prompt.submit hook')
     if (e.origin?.kind === 'plugin' && failSubmit && failSubmit.test(e.text)) throw new Error('not now')
     // a host that refuses the submit (Stop, its limit, another hook) resolves { drop }
     if (e.origin?.kind === 'plugin') seen.attempts.push(e.text)
@@ -79,6 +84,11 @@ let beforeDrop: ((e: any) => Promise<void>) | null = null
 let duringSubmit: ((e: any) => Promise<void>) | null = null
 // screen recording is on: names and secrets are masked in what the mod shows
 let recordingOn = false
+// the host still has the prompt hook open: it refuses a /compact and a resend
+let hookOpen: () => boolean = () => false
+// the backup copy of a queued message is written only when the test releases it
+let slowSave = false
+let releaseSave: () => void = () => {}
 // the engine's /compact throws
 let failCompact = false
 // the engine's /compact never settles
@@ -1464,6 +1474,60 @@ test('a big chat reopened inside the hour compacts before its first send', async
   await clock.advance(100)
   expect(seen.asks).toBe(0)
   expect(seen.compacts).toBe(1)
+})
+
+// 2026-12-23: on a busy machine the backup copy took longer than the 50 ms timer, so the compaction and the resend ran while the
+// prompt hook was still open; the host refused both and the message sat unsent in the prompt box
+test('a slow backup copy does not cost the message: compaction and resend wait for the hook to close', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  answer(on, seen, null)
+  let open = false
+  hookOpen = () => open
+  try {
+    await clock.advance(60000)
+    kept.set('last:sid-test', { ctx: 260000, at: await clock.now(), model: 'claude-opus-5-5' })
+    await clock.advance(31 * 60000)
+    await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+    slowSave = true
+    open = true
+    const sent = $.prompt.submit({ text: 'Try again', origin: COMPOSER, wait: false } as never).then(() => (open = false))
+    await clock.advance(3000)
+    releaseSave()
+    slowSave = false
+    await sent
+    await settle(clock, () => seen.submits.length > 0)
+    expect(seen.compacts).toBe(1)
+    expect(seen.submits).toEqual(['Try again'])
+    expect(seen.fills).toEqual([])
+  } finally {
+    hookOpen = () => false
+    slowSave = false
+  }
+})
+
+test('a compaction and a resend refused while the hook is still closing: the message goes on the second try', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  answer(on, seen, null)
+  let closing = true
+  hookOpen = () => closing
+  try {
+    await clock.advance(60000)
+    kept.set('last:sid-test', { ctx: 260000, at: await clock.now(), model: 'claude-opus-5-5' })
+    await clock.advance(31 * 60000)
+    await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+    await $.prompt.submit({ text: 'Try again', origin: COMPOSER, wait: false } as never)
+    await settle(clock, () => seen.log.includes('compact-failed'))
+    await clock.advance(100)
+    closing = false
+    await settle(clock, () => seen.submits.length > 0)
+    expect(seen.compacts).toBe(0)
+    expect(seen.submits).toEqual(['Try again'])
+    expect(seen.fills).toEqual([])
+  } finally {
+    hookOpen = () => false
+  }
 })
 
 // A reload of this mod (an update, an enable) fires session.start again in the live process: its own

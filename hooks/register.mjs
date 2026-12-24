@@ -468,8 +468,11 @@ function compactThenSend($, e, unattended, from = '', logged = false) {
   // the chat this queue belongs to: a /clear before the timer fires hands it back, and this run must not take the next chat's
   const epoch = chatEpoch
   // a throw must not leave the queue set, or every later message would wait forever: send what is left as is
-  $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
-  return msg.saved.then(() => drop)
+  // only once the copy is saved: this hook stays open until then, and the host refuses a /compact and a resend from an open prompt hook
+  return msg.saved.then(() => {
+    $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
+    return drop
+  })
 }
 
 // Who sent a prompt, for the resend's first line and the log: the kind, and a plugin's or server's name
@@ -772,7 +775,12 @@ async function drainQueue($, epoch, tally) {
 // true once the message is submitted; false when it was refused or could not be (the caller puts it back)
 async function resend($, msg, epoch = chatEpoch) {
   const send = { text: msg.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) }
-  for (const asUser of msg.modes) {
+  // every way threw: a slow host can still be closing the prompt hook, and takes no submit until then, so one more round
+  for (const asUser of [...msg.modes, null, ...msg.modes]) {
+    if (asUser === null) {
+      await new Promise((res) => $.clock.after(500, res))
+      continue
+    }
     // the chat changed while an earlier attempt was out: never try the old chat's message in the new one
     if (epoch !== chatEpoch) return false
     let r
