@@ -468,8 +468,11 @@ function compactThenSend($, e, unattended, from = '', logged = false) {
   // the chat this queue belongs to: a /clear before the timer fires hands it back, and this run must not take the next chat's
   const epoch = chatEpoch
   // a throw must not leave the queue set, or every later message would wait forever: send what is left as is
-  $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
-  return msg.saved.then(() => drop)
+  // only once the copy is saved: this hook stays open until then, and the host refuses a /compact and a resend from an open prompt hook
+  return msg.saved.then(() => {
+    $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
+    return drop
+  })
 }
 
 // Who sent a prompt, for the resend's first line and the log: the kind, and a plugin's or server's name
@@ -541,7 +544,10 @@ function coldLog($, fields) {
 const COMPACT_DEADLINE = 10 * MIN
 const TIMED_OUT = Symbol('timed out')
 
-async function runCompactThenSend($) {
+// the host's refusal of a call made while the prompt hook is still open
+const HOOK_OPEN = /called from a prompt\.submit hook/
+
+async function runCompactThenSend($, again = false) {
   const unattended = pending.some((m) => m.logged)
   const epoch = chatEpoch
   try {
@@ -592,6 +598,11 @@ async function runCompactThenSend($) {
     }
   } catch (err) {
     if (epoch !== chatEpoch) return
+    // a slow machine can still be closing the hook: the resend would be refused too, so wait and try once more
+    if (!again && HOOK_OPEN.test(String((err && err.message) || err))) {
+      await new Promise((resolve) => $.clock.after(2000, resolve))
+      return epoch === chatEpoch ? runCompactThenSend($, true) : undefined
+    }
     compactTriedAt = now
     if (unattended) coldLog($, { action: 'compact-failed', error: clip(String((err && err.message) || err), 200) })
     $.ui.toast('Could not compact (' + clip(String((err && err.message) || err), 80) + '), so the message goes as typed.', { timeoutMs: 8000 })
