@@ -544,10 +544,7 @@ function coldLog($, fields) {
 const COMPACT_DEADLINE = 10 * MIN
 const TIMED_OUT = Symbol('timed out')
 
-// the host's refusal of a call made while the prompt hook is still open
-const HOOK_OPEN = /called from a prompt\.submit hook/
-
-async function runCompactThenSend($, again = false) {
+async function runCompactThenSend($) {
   const unattended = pending.some((m) => m.logged)
   const epoch = chatEpoch
   try {
@@ -598,11 +595,6 @@ async function runCompactThenSend($, again = false) {
     }
   } catch (err) {
     if (epoch !== chatEpoch) return
-    // a slow machine can still be closing the hook: the resend would be refused too, so wait and try once more
-    if (!again && HOOK_OPEN.test(String((err && err.message) || err))) {
-      await new Promise((resolve) => $.clock.after(2000, resolve))
-      return epoch === chatEpoch ? runCompactThenSend($, true) : undefined
-    }
     compactTriedAt = now
     if (unattended) coldLog($, { action: 'compact-failed', error: clip(String((err && err.message) || err), 200) })
     $.ui.toast('Could not compact (' + clip(String((err && err.message) || err), 80) + '), so the message goes as typed.', { timeoutMs: 8000 })
@@ -783,7 +775,12 @@ async function drainQueue($, epoch, tally) {
 // true once the message is submitted; false when it was refused or could not be (the caller puts it back)
 async function resend($, msg, epoch = chatEpoch) {
   const send = { text: msg.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) }
-  for (const asUser of msg.modes) {
+  // every way threw: a slow host can still be closing the prompt hook, and takes no submit until then, so one more round
+  for (const asUser of [...msg.modes, null, ...msg.modes]) {
+    if (asUser === null) {
+      await new Promise((res) => $.clock.after(500, res))
+      continue
+    }
     // the chat changed while an earlier attempt was out: never try the old chat's message in the new one
     if (epoch !== chatEpoch) return false
     let r

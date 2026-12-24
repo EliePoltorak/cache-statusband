@@ -36,7 +36,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
   on('fs.exists', (_: unknown, e: any) => ({ value: String(e.path ?? e).includes('.active') || (recordingOn && String(e.path ?? e).includes('recording.json')) || (String(e.path ?? e).split(String.fromCharCode(92)).join('/').endsWith('/.claude-shared/state') && !noStateDir) || (String(e.path ?? e).includes('cold-compact-log') && seen.log !== '') }))
   on('fs.read', (_: unknown, e: any) => ({ value: String(e.path ?? e).includes('cold-compact-log') ? seen.log : String(e.path ?? e).includes('recording.json') ? '{"on":true}' : seat.label }))
   on('command.run', (_: unknown, e: any) => {
-    if (e.command === 'compact' && hookOpen()) throw new Error('command.run: called from a prompt.submit hook, it would wait on the turn this hook is holding (host check)')
+    if (e.command === 'compact' && hookOpen()) throw new Error('called from a prompt.submit hook')
     if (e.command === 'compact') seen.compacts++, seen.order.push('compact')
     if (e.command === 'compact' && failCompact) throw new Error('compactor down')
     if (e.command === 'compact' && hangCompact) return new Promise(() => {})
@@ -44,7 +44,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
     return { text: e.command === 'compact' ? compactOutput : '' }
   })
   on('prompt.submit', async (_: unknown, e: any) => {
-    if (e.origin?.kind === 'plugin' && hookOpen()) throw new Error('prompt.submit: called from a prompt.submit hook (host check)')
+    if (e.origin?.kind === 'plugin' && hookOpen()) throw new Error('called from a prompt.submit hook')
     if (e.origin?.kind === 'plugin' && failSubmit && failSubmit.test(e.text)) throw new Error('not now')
     // a host that refuses the submit (Stop, its limit, another hook) resolves { drop }
     if (e.origin?.kind === 'plugin') seen.attempts.push(e.text)
@@ -1506,23 +1506,25 @@ test('a slow backup copy does not cost the message: compaction and resend wait f
   }
 })
 
-test('a compaction refused because the hook is still closing is tried once more, and the message goes', async ($, on) => {
+test('a compaction and a resend refused while the hook is still closing: the message goes on the second try', async ($, on) => {
   const kept = new Map<string, unknown>()
   const { clock, seen } = engine($, on, { label: 'A' }, kept)
   answer(on, seen, null)
-  let refusals = 0
-  hookOpen = () => refusals++ < 1
+  let closing = true
+  hookOpen = () => closing
   try {
     await clock.advance(60000)
     kept.set('last:sid-test', { ctx: 260000, at: await clock.now(), model: 'claude-opus-5-5' })
     await clock.advance(31 * 60000)
     await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
     await $.prompt.submit({ text: 'Try again', origin: COMPOSER, wait: false } as never)
-    await clock.advance(3000)
+    await settle(clock, () => seen.log.includes('compact-failed'))
+    await clock.advance(100)
+    closing = false
     await settle(clock, () => seen.submits.length > 0)
-    expect(seen.compacts).toBe(1)
+    expect(seen.compacts).toBe(0)
     expect(seen.submits).toEqual(['Try again'])
-    expect(seen.log).not.toContain('compact-failed')
+    expect(seen.fills).toEqual([])
   } finally {
     hookOpen = () => false
   }
