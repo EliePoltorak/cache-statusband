@@ -468,11 +468,11 @@ function compactThenSend($, e, unattended, from = '', logged = false) {
   // the chat this queue belongs to: a /clear before the timer fires hands it back, and this run must not take the next chat's
   const epoch = chatEpoch
   // a throw must not leave the queue set, or every later message would wait forever: send what is left as is
-  // armed once the queue backup settles, not now: the hook is held until then, and a timer that fires while it still is makes the
-  // host refuse command.run ("called from a prompt.submit hook") and the resend, which put the message back in the box (maint-442, 2026-12-21)
-  const go = () => $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
-  msg.saved.then(go, go)
-  return msg.saved.then(() => drop)
+  // only once the copy is saved: this hook stays open until then, and the host refuses a /compact and a resend from an open prompt hook
+  return msg.saved.then(() => {
+    $.clock.after(50, () => epoch === chatEpoch && runCompactThenSend($).catch(() => epoch === chatEpoch && drain($, epoch).catch(() => {})))
+    return drop
+  })
 }
 
 // Who sent a prompt, for the resend's first line and the log: the kind, and a plugin's or server's name
@@ -544,11 +544,11 @@ function coldLog($, fields) {
 const COMPACT_DEADLINE = 10 * MIN
 const TIMED_OUT = Symbol('timed out')
 
-// The host refuses command.run while a prompt.submit hook is still held. A slow store write or a slow host can still leave one
-// held when this runs, so that one refusal is retried after a wait, never turned into a put-back; any other error throws at once.
-// shortcut: three retries (1 s, 3 s, 10 s); past that the message is sent as typed by the drain, and the log says compact-failed
-const HOOK_HELD = /prompt\.submit hook|host check/i
-async function compactRetry($) {
+// A slow host can still be closing the prompt hook when this runs, and refuses command.run until it has: that one refusal is
+// tried again after a wait, so a cold chat is still compacted. Any other error throws at once.
+// shortcut: three retries (1 s, 3 s, 10 s); past that the drain sends the message as typed, and the log says compact-failed
+const HOOK_HELD = /called from a prompt\.submit hook/i
+async function compactRetry($, epoch) {
   for (let i = 0; ; i++) {
     try {
       return await $.command.run({ command: 'compact', args: '' }) // async: a synchronous throw rejects here
@@ -557,6 +557,7 @@ async function compactRetry($) {
       if (i >= 3 || !HOOK_HELD.test(why)) throw err
       coldLog($, { action: 'compact-retry', attempt: i + 1, error: clip(why, 200) })
       await new Promise((res) => $.clock.after([1000, 3000, 10000][i], () => res(0)))
+      if (epoch !== chatEpoch) throw err // the chat changed during the wait: never compact the next one
     }
   }
 }
@@ -569,7 +570,7 @@ async function runCompactThenSend($) {
     compactRuns++
     compactLive = true
     // async, so a synchronous throw rejects here rather than skipping the reset below
-    const run = compactRetry($)
+    const run = compactRetry($, epoch)
     const gen = compactRuns
     // only the latest run's end clears the flag: an older one settling late must not
     const settled = () => {
@@ -792,7 +793,12 @@ async function drainQueue($, epoch, tally) {
 // true once the message is submitted; false when it was refused or could not be (the caller puts it back)
 async function resend($, msg, epoch = chatEpoch) {
   const send = { text: msg.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) }
-  for (const asUser of msg.modes) {
+  // every way threw: a slow host can still be closing the prompt hook, and takes no submit until then, so one more round
+  for (const asUser of [...msg.modes, null, ...msg.modes]) {
+    if (asUser === null) {
+      await new Promise((res) => $.clock.after(500, res))
+      continue
+    }
     // the chat changed while an earlier attempt was out: never try the old chat's message in the new one
     if (epoch !== chatEpoch) return false
     let r
@@ -1265,13 +1271,15 @@ async function tick($) {
   now = await $.clock.now()
   try {
     await resumeStep($)
+    // each store step fails on its own, so a damaged store does not stop keep warm or the cold warning
     await refreshPlan($)
-    await loadSettings($) // /cache set in another session applies here too
+    await loadSettings($).catch(() => {}) // /cache set in another session applies here too
     await readRecording($)
-    await applyRemoteCommands($)
+    await applyRemoteCommands($).catch(() => {})
     await keepWarmStep($)
     await heartbeat($, true)
-    await readFleet($)
+    // this session is all a store that cannot be read leaves to warn about
+    await readFleet($).catch(() => { fleet = [{ ...myHeartbeat(), self: true }] })
     warnStep($)
   } finally {
     // a store lock held by another session must not freeze the band's clocks
@@ -1334,7 +1342,8 @@ export function register(on, options = {}) {
     S.cwd = await $.session.cwd()
     S.label = basename(S.cwd)
     S.model = await $.session.model()
-    await loadSettings($)
+    // a store that cannot be read (a damaged file, 2026-12-02) must not stop the start: past this line the surface is read
+    await loadSettings($).catch(() => {})
     await readRecording($)
     let surface = null
     try {

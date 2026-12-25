@@ -15,7 +15,10 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
   if (kept) {
     // a store already holding what an earlier run of this mod wrote
     on('store.get', (_: unknown, e: any) => ({ value: kept.get(e.key) }))
-    on('store.set', (_: unknown, e: any) => (kept.set(e.key, e.value), { value: undefined }))
+    on('store.set', async (_: unknown, e: any) => {
+      if (slowSave && String(e.key).startsWith('queued')) await new Promise<void>((res) => (releaseSave = res))
+      return kept.set(e.key, e.value), { value: undefined }
+    })
     on('store.delete', (_: unknown, e: any) => (kept.delete(e.key), { value: undefined }))
     on('store.keys', () => ({ value: [...kept.keys()] }))
   } else mock.store(on)
@@ -33,6 +36,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
   on('fs.exists', (_: unknown, e: any) => ({ value: String(e.path ?? e).includes('.active') || (recordingOn && String(e.path ?? e).includes('recording.json')) || (String(e.path ?? e).split(String.fromCharCode(92)).join('/').endsWith('/.claude-shared/state') && !noStateDir) || (String(e.path ?? e).includes('cold-compact-log') && seen.log !== '') }))
   on('fs.read', (_: unknown, e: any) => ({ value: String(e.path ?? e).includes('cold-compact-log') ? seen.log : String(e.path ?? e).includes('recording.json') ? '{"on":true}' : seat.label }))
   on('command.run', (_: unknown, e: any) => {
+    if (e.command === 'compact' && hookOpen()) throw new Error('called from a prompt.submit hook')
     if (e.command === 'compact') seen.compacts++, seen.order.push('compact')
     if (e.command === 'compact' && failCompact) throw new Error('compactor down')
     if (e.command === 'compact' && hangCompact) return new Promise(() => {})
@@ -40,6 +44,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
     return { text: e.command === 'compact' ? compactOutput : '' }
   })
   on('prompt.submit', async (_: unknown, e: any) => {
+    if (e.origin?.kind === 'plugin' && hookOpen()) throw new Error('called from a prompt.submit hook')
     if (e.origin?.kind === 'plugin' && failSubmit && failSubmit.test(e.text)) throw new Error('not now')
     // a host that refuses the submit (Stop, its limit, another hook) resolves { drop }
     if (e.origin?.kind === 'plugin') seen.attempts.push(e.text)
@@ -79,6 +84,11 @@ let beforeDrop: ((e: any) => Promise<void>) | null = null
 let duringSubmit: ((e: any) => Promise<void>) | null = null
 // screen recording is on: names and secrets are masked in what the mod shows
 let recordingOn = false
+// the host still has the prompt hook open: it refuses a /compact and a resend
+let hookOpen: () => boolean = () => false
+// the backup copy of a queued message is written only when the test releases it
+let slowSave = false
+let releaseSave: () => void = () => {}
 // the engine's /compact throws
 let failCompact = false
 // the engine's /compact never settles
@@ -1466,6 +1476,107 @@ test('a big chat reopened inside the hour compacts before its first send', async
   expect(seen.compacts).toBe(1)
 })
 
+// 2026-12-23: on a busy machine the backup copy took longer than the 50 ms timer, so the compaction and the resend ran while the
+// prompt hook was still open; the host refused both and the message sat unsent in the prompt box
+test('a slow backup copy does not cost the message: compaction and resend wait for the hook to close', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  answer(on, seen, null)
+  let open = false
+  hookOpen = () => open
+  try {
+    await clock.advance(60000)
+    kept.set('last:sid-test', { ctx: 260000, at: await clock.now(), model: 'claude-opus-5-5' })
+    await clock.advance(31 * 60000)
+    await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+    slowSave = true
+    open = true
+    const sent = $.prompt.submit({ text: 'Try again', origin: COMPOSER, wait: false } as never).then(() => (open = false))
+    await clock.advance(3000)
+    releaseSave()
+    slowSave = false
+    await sent
+    await settle(clock, () => seen.submits.length > 0)
+    expect(seen.compacts).toBe(1)
+    expect(seen.submits).toEqual(['Try again'])
+    expect(seen.fills).toEqual([])
+  } finally {
+    hookOpen = () => false
+    slowSave = false
+  }
+})
+
+test('a compaction and a resend refused while the hook is still closing: the message goes on the second try', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  answer(on, seen, null)
+  let closing = true
+  hookOpen = () => closing
+  try {
+    await clock.advance(60000)
+    kept.set('last:sid-test', { ctx: 260000, at: await clock.now(), model: 'claude-opus-5-5' })
+    await clock.advance(31 * 60000)
+    await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+    await $.prompt.submit({ text: 'Try again', origin: COMPOSER, wait: false } as never)
+    await settle(clock, () => seen.log.includes('compact-failed'))
+    await clock.advance(100)
+    closing = false
+    await settle(clock, () => seen.submits.length > 0)
+    expect(seen.compacts).toBe(0)
+    expect(seen.submits).toEqual(['Try again'])
+    expect(seen.fills).toEqual([])
+  } finally {
+    hookOpen = () => false
+  }
+})
+
+// The retries wait 1 s, 3 s and 10 s; a chat change during a wait must not compact the next chat
+async function compactWhileHeld($: any, on: any) {
+  const kept = new Map<string, unknown>()
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  answer(on, seen, null)
+  await clock.advance(60000)
+  kept.set('last:sid-test', { ctx: 260000, at: await clock.now(), model: 'claude-opus-5-5' })
+  await clock.advance(31 * 60000)
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit({ text: 'Try again', origin: COMPOSER, wait: false } as never)
+  await settle(clock, () => seen.log.includes('compact-retry'))
+  expect(seen.log).toContain('"action":"compact-retry"')
+  return { clock, seen }
+}
+
+test('a compaction refused while the hook is closing is tried again, then the message goes', async ($, on) => {
+  let closing = true
+  hookOpen = () => closing
+  try {
+    const { clock, seen } = await compactWhileHeld($, on)
+    closing = false
+    await clock.advance(1000)
+    await settle(clock, () => seen.submits.length > 0)
+    expect(seen.compacts).toBe(1)
+    expect(seen.submits).toEqual(['Try again'])
+    expect(seen.fills).toEqual([])
+  } finally {
+    hookOpen = () => false
+  }
+})
+
+test('a chat change during the retry wait does not compact the next chat', async ($, on) => {
+  let closing = true
+  hookOpen = () => closing
+  try {
+    const { clock, seen } = await compactWhileHeld($, on)
+    await ($ as any).classic.SessionStart({ source: 'clear', transcript_path: '' })
+    closing = false
+    await clock.advance(20000)
+    expect(seen.compacts).toBe(0)
+    expect(seen.submits).toEqual([])
+    expect(JSON.stringify(seen.fills)).toMatch(/Try again/)
+  } finally {
+    hookOpen = () => false
+  }
+})
+
 // A reload of this mod (an update, an enable) fires session.start again in the live process: its own
 // heartbeat is moments old, so a warm chat is not taken for a reopened one and is not compacted
 test('a reload of the mod does not make a warm chat look reopened', async ($, on) => {
@@ -2274,4 +2385,35 @@ test("recovery puts only the current chat's saved messages in the box without se
   expect(seen.submits.length).toBe(0)
   expect(kept.has('queued:sid-test:100:1')).toBe(false)
   expect(kept.has('queued:other:100:1')).toBe(true)
+})
+
+// the store's file was damaged on 2026-12-02: every read failed, the start stopped, and the terminal's band lost the model and effort
+test('a store that cannot be read still gives the terminal its model, effort and seat, and keep warm still pings', SETUP, async ($, on) => {
+  const broken = () => { throw new Error('Unexpected non-whitespace character after JSON') }
+  const kept = { get: broken, set: broken, delete: broken, keys: broken } as never
+  const { clock, seen } = engine($, on, { label: 'A' }, kept)
+  let pings = 0
+  on('model.fork', () => (pings++, { value: { text: 'ok', usage: usage({ cache_read_input_tokens: 300000 }) } }))
+  on('turn.step', async function* () {
+    return { answer: '', toolUses: [], usage: usage({ cache_read_input_tokens: 300000 }) }
+  })
+  on('turn.complete', () => ({ text: '' }))
+  on('session.usage', () => ({ value: { context: { tokens: 300000, window: 1000000 } } }))
+  await start($, 300000, clock)
+  const it = ($ as any).turn.step({ model: 'claude-opus-5-5', effort: 'high', messages: [] })
+  if (it && typeof it[Symbol.asyncIterator] === 'function') for await (const _ of it) void _
+  else await it
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't', reason: 'end_turn' } as never)
+  const band = JSON.stringify(await $.ui.render({ component: 'AbovePrompt', surface: 'terminal', props: { bodyColumns: 200 } } as never))
+  expect(band).toContain('Opus 5.5')
+  expect(band).toMatch(/high/i)
+  expect(band).toMatch(/seat A/i)
+  await clock.advance(53 * 60000)
+  await settle(clock, () => pings > 0)
+  expect(pings).toBeGreaterThan(0)
+  // with keep warm off, the warning before the cache goes cold still comes
+  await $.command.run({ command: 'keepwarm', args: 'off' })
+  await clock.advance(56 * 60000)
+  await settle(clock, () => seen.toasts.some((x) => /cache goes cold in/.test(x)))
+  expect(seen.toasts.join(' ')).toMatch(/This session: 300k-token cache goes cold in/)
 })
