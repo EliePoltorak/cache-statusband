@@ -548,7 +548,8 @@ const TIMED_OUT = Symbol('timed out')
 // tried again after a wait, so a cold chat is still compacted. Any other error throws at once.
 // shortcut: three retries (1 s, 3 s, 10 s); past that the drain sends the message as typed, and the log says compact-failed
 const HOOK_HELD = /called from a prompt\.submit hook/i
-async function compactRetry($, epoch) {
+// `moved` says whether the chat changed since: never compact the next one
+export async function compactRetry($, moved) {
   for (let i = 0; ; i++) {
     try {
       return await $.command.run({ command: 'compact', args: '' }) // async: a synchronous throw rejects here
@@ -557,7 +558,7 @@ async function compactRetry($, epoch) {
       if (i >= 3 || !HOOK_HELD.test(why)) throw err
       coldLog($, { action: 'compact-retry', attempt: i + 1, error: clip(why, 200) })
       await new Promise((res) => $.clock.after([1000, 3000, 10000][i], () => res(0)))
-      if (epoch !== chatEpoch) throw err // the chat changed during the wait: never compact the next one
+      if (moved()) throw err
     }
   }
 }
@@ -570,7 +571,7 @@ async function runCompactThenSend($) {
     compactRuns++
     compactLive = true
     // async, so a synchronous throw rejects here rather than skipping the reset below
-    const run = compactRetry($, epoch)
+    const run = compactRetry($, () => epoch !== chatEpoch)
     const gen = compactRuns
     // only the latest run's end clears the flag: an older one settling late must not
     const settled = () => {

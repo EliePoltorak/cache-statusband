@@ -1,7 +1,7 @@
 import { expect, mock, test as kitTest } from 'claude-code/testing'
 // The kit's 5 s per test fails whichever test is running when other sessions load the machine (2026-11-03)
 const test = (name: string, a: any, b?: any) => (b ? kitTest(name, { timeoutMs: 30000, ...a }, b) : kitTest(name, { timeoutMs: 30000 }, a))
-import { ago, borrowedLimits, capFirst, fableLimit, HUES, paint, pattern, resumeTime, spentWindows, lastContext, modelName, planWindows, untilText } from './register.mjs'
+import { ago, borrowedLimits, capFirst, fableLimit, HUES, paint, pattern, resumeTime, spentWindows, lastContext, modelName, planWindows, untilText, compactRetry } from './register.mjs'
 
 const COMPOSER = { kind: 'composer' } as never
 let compactOutput = '' // what the engine's /compact prints: '' compacted, 'Not compacted · …' refused
@@ -1530,51 +1530,35 @@ test('a compaction and a resend refused while the hook is still closing: the mes
   }
 })
 
-// The retries wait 1 s, 3 s and 10 s; a chat change during a wait must not compact the next chat
-async function compactWhileHeld($: any, on: any) {
-  const kept = new Map<string, unknown>()
-  const { clock, seen } = engine($, on, { label: 'A' }, kept)
-  answer(on, seen, null)
-  await clock.advance(60000)
-  kept.set('last:sid-test', { ctx: 260000, at: await clock.now(), model: 'claude-opus-5-5' })
-  await clock.advance(31 * 60000)
-  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
-  await $.prompt.submit({ text: 'Try again', origin: COMPOSER, wait: false } as never)
-  await settle(clock, () => seen.log.includes('compact-retry'))
-  expect(seen.log).toContain('"action":"compact-retry"')
-  return { clock, seen }
-}
-
-test('a compaction refused while the hook is closing is tried again, then the message goes', async ($, on) => {
-  let closing = true
-  hookOpen = () => closing
-  try {
-    const { clock, seen } = await compactWhileHeld($, on)
-    closing = false
-    await clock.advance(1000)
-    await settle(clock, () => seen.submits.length > 0)
-    expect(seen.compacts).toBe(1)
-    expect(seen.submits).toEqual(['Try again'])
-    expect(seen.fills).toEqual([])
-  } finally {
-    hookOpen = () => false
+// The kit reports a handler that threw as "no implementation for command.run", never the host's own words, so the retry is
+// tested on a host of its own: `refusals` is what /compact answers first, one entry per try
+function refusingHost(refusals: string[]) {
+  const seen = { tries: 0, waits: [] as number[] }
+  const $ = {
+    command: { run: async () => { const why = refusals[seen.tries++]; if (why) throw new Error(why); return { text: '' } } },
+    clock: { after: (ms: number, f: () => void) => (seen.waits.push(ms), queueMicrotask(f)) },
+    fs: { exists: async () => false },
   }
+  return { $, seen }
+}
+const HELD = 'cache-statusband: command.run: called from a prompt.submit hook, it would wait on the turn this hook is holding; run it from a later event (turn.complete)'
+
+test('a compaction refused while the prompt hook is closing is tried again after 1, 3 and 10 s, then given up', async () => {
+  const twice = refusingHost([HELD, HELD])
+  expect(await compactRetry(twice.$, () => false)).toEqual({ text: '' })
+  expect(twice.seen).toEqual({ tries: 3, waits: [1000, 3000] })
+  const always = refusingHost([HELD, HELD, HELD, HELD, HELD])
+  await expect(compactRetry(always.$, () => false)).rejects.toThrow('called from a prompt.submit hook')
+  expect(always.seen).toEqual({ tries: 4, waits: [1000, 3000, 10000] })
 })
 
-test('a chat change during the retry wait does not compact the next chat', async ($, on) => {
-  let closing = true
-  hookOpen = () => closing
-  try {
-    const { clock, seen } = await compactWhileHeld($, on)
-    await ($ as any).classic.SessionStart({ source: 'clear', transcript_path: '' })
-    closing = false
-    await clock.advance(20000)
-    expect(seen.compacts).toBe(0)
-    expect(seen.submits).toEqual([])
-    expect(JSON.stringify(seen.fills)).toMatch(/Try again/)
-  } finally {
-    hookOpen = () => false
-  }
+test('a compaction is not tried again after another error, or once the chat changed during the wait', async () => {
+  const other = refusingHost(['compactor down'])
+  await expect(compactRetry(other.$, () => false)).rejects.toThrow('compactor down')
+  expect(other.seen).toEqual({ tries: 1, waits: [] })
+  const moved = refusingHost([HELD])
+  await expect(compactRetry(moved.$, () => true)).rejects.toThrow('called from a prompt.submit hook')
+  expect(moved.seen).toEqual({ tries: 1, waits: [1000] })
 })
 
 // A reload of this mod (an update, an enable) fires session.start again in the live process: its own
