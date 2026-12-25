@@ -1506,6 +1506,7 @@ test('a slow backup copy does not cost the message: compaction and resend wait f
   }
 })
 
+// The kit gives the mod no reason for this refusal, so the compaction is not tried again here (compactRetry's own tests are below)
 test('a compaction and a resend refused while the hook is still closing: the message goes on the second try', async ($, on) => {
   const kept = new Map<string, unknown>()
   const { clock, seen } = engine($, on, { label: 'A' }, kept)
@@ -1536,7 +1537,7 @@ function refusingHost(refusals: string[]) {
   const seen = { tries: 0, waits: [] as number[] }
   const $ = {
     command: { run: async () => { const why = refusals[seen.tries++]; if (why) throw new Error(why); return { text: '' } } },
-    clock: { after: (ms: number, f: () => void) => (seen.waits.push(ms), queueMicrotask(f)) },
+    clock: { after: (ms: number, f: () => void) => (seen.waits.push(ms), f()) },
     fs: { exists: async () => false },
   }
   return { $, seen }
