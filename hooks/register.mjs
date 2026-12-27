@@ -544,6 +544,25 @@ function coldLog($, fields) {
 const COMPACT_DEADLINE = 10 * MIN
 const TIMED_OUT = Symbol('timed out')
 
+// A slow host can still be closing the prompt hook when this runs, and refuses command.run until it has: that one refusal is
+// tried again after a wait, so a cold chat is still compacted. Any other error throws at once.
+// shortcut: three retries (1 s, 3 s, 10 s); past that the drain sends the message as typed, and the log says compact-failed
+const HOOK_HELD = /called from a prompt\.submit hook/i
+// `moved` says whether the chat changed since: never compact the next one
+export async function compactRetry($, moved) {
+  for (let i = 0; ; i++) {
+    try {
+      return await $.command.run({ command: 'compact', args: '' }) // async: a synchronous throw rejects here
+    } catch (err) {
+      const why = String((err && err.message) || err)
+      if (i >= 3 || !HOOK_HELD.test(why)) throw err
+      coldLog($, { action: 'compact-retry', attempt: i + 1, error: clip(why, 200) })
+      await new Promise((res) => $.clock.after([1000, 3000, 10000][i], () => res(0)))
+      if (moved()) throw err
+    }
+  }
+}
+
 async function runCompactThenSend($) {
   const unattended = pending.some((m) => m.logged)
   const epoch = chatEpoch
@@ -552,7 +571,7 @@ async function runCompactThenSend($) {
     compactRuns++
     compactLive = true
     // async, so a synchronous throw rejects here rather than skipping the reset below
-    const run = (async () => $.command.run({ command: 'compact', args: '' }))()
+    const run = compactRetry($, () => epoch !== chatEpoch)
     const gen = compactRuns
     // only the latest run's end clears the flag: an older one settling late must not
     const settled = () => {
@@ -596,7 +615,7 @@ async function runCompactThenSend($) {
   } catch (err) {
     if (epoch !== chatEpoch) return
     compactTriedAt = now
-    if (unattended) coldLog($, { action: 'compact-failed', error: clip(String((err && err.message) || err), 200) })
+    coldLog($, { action: 'compact-failed', error: clip(String((err && err.message) || err), 200) })
     $.ui.toast('Could not compact (' + clip(String((err && err.message) || err), 80) + '), so the message goes as typed.', { timeoutMs: 8000 })
   }
   // what waited during the compaction goes now, in order; anything arriving meanwhile joins the queue
