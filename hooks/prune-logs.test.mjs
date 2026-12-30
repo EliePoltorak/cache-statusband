@@ -9,7 +9,7 @@ import { PRUNE_LOGS_JS } from './register.mjs'
 
 const DAY = 86400000
 const LOG = 'cache-keeper-cold-compact-log-'
-const prune = (dir) => spawnSync(process.execPath, ['-e', PRUNE_LOGS_JS, dir, String(30 * DAY), `${LOG}me.txt`])
+const prune = (dir, ...node) => spawnSync(process.execPath, [...node, '-e', PRUNE_LOGS_JS, dir, String(30 * DAY), `${LOG}me.txt`])
 
 test('only old logs of other chats go; anything that may hold an undelivered message stays', () => {
   const dir = fs.mkdtempSync(join(tmpdir(), 'prune-logs-'))
@@ -36,4 +36,26 @@ test('only old logs of other chats go; anything that may hold an undelivered mes
 
 test('a missing folder is left alone', () => {
   assert.equal(prune(join(tmpdir(), `prune-logs-missing-${process.pid}`)).status, 0)
+})
+
+test('a log written between the check and the delete stays', () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'prune-logs-'))
+  try {
+    const log = join(dir, `${LOG}old.txt`), late = join(dir, 'late.cjs')
+    fs.writeFileSync(log, '{"action":"compact"}\n')
+    fs.utimesSync(log, new Date(0), new Date(0))
+    // stands in for the resumed chat: writes as soon as the script has read the log
+    fs.writeFileSync(late, `const fs = require('fs'), read = fs.readFileSync
+let done
+fs.readFileSync = (path, ...rest) => {
+  const text = read(path, ...rest)
+  if (!done && String(path).endsWith('old.txt')) { done = true; fs.appendFileSync(path, '{"action":"not-resent"}') }
+  return text
+}`)
+    assert.equal(prune(dir, '-r', late).status, 0)
+    assert.match(fs.readFileSync(log, 'utf8'), /not-resent/)
+    assert.deepEqual(fs.readdirSync(dir).sort(), [`${LOG}old.txt`, 'late.cjs'].sort())
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

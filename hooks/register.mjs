@@ -1157,12 +1157,21 @@ export const PRUNE_LOGS_JS = `
 const fs = require('fs'), { join } = require('path')
 const [dir, age, current] = process.argv.slice(1)
 const cutoff = Date.now() - Number(age)
+const stale = (path) => {
+  const stat = fs.lstatSync(path)
+  return stat.isFile() && stat.nlink === 1 && stat.mtimeMs < cutoff && !fs.readFileSync(path, 'utf8').includes('"not-resent"')
+}
 try {
   if (fs.lstatSync(dir).isDirectory()) for (const name of fs.readdirSync(dir)) {
     if (!name.startsWith('cache-keeper-cold-compact-log-') || !name.endsWith('.txt') || name.toLowerCase() === current.toLowerCase()) continue
     try {
-      const path = join(dir, name), stat = fs.lstatSync(path)
-      if (stat.isFile() && stat.nlink === 1 && stat.mtimeMs < cutoff && !fs.readFileSync(path, 'utf8').includes('"not-resent"')) fs.unlinkSync(path)
+      const path = join(dir, name), held = path + '.prune'
+      if (!stale(path) || fs.existsSync(held)) continue
+      // Its chat may write between the check and the delete: check again under another name, and put a changed log
+      // back. linkSync never replaces a newer log; if there is one, the held copy stays.
+      fs.renameSync(path, held)
+      if (!stale(held)) fs.linkSync(held, path)
+      fs.unlinkSync(held)
     } catch {}
   }
 } catch {}`
