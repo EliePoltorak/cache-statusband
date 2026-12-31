@@ -1168,7 +1168,7 @@ try {
   if (fs.lstatSync(dir).isDirectory()) for (const name of fs.readdirSync(dir)) {
     if (!name.startsWith('cache-keeper-cold-compact-log-') || !name.endsWith('.txt') || name.toLowerCase() === current.toLowerCase()) continue
     try {
-      const path = join(dir, name), held = path + '.prune'
+      const path = join(dir, name), held = path + '.' + process.pid + '.prune' // two runs never share it
       if (!stale(path) || fs.existsSync(held)) continue
       // Its chat may write between the check and the delete: check again under another name, and put a changed log
       // back. linkSync never replaces a newer log; if there is one, the held copy stays.
