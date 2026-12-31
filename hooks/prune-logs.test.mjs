@@ -34,6 +34,22 @@ test('only old logs of other chats go; anything that may hold an undelivered mes
   }
 })
 
+// a message lost in a crash never gets a 'not-resent' line: these lines are then its only record
+for (const action of ['queued-head', 'queued-behind-compact', 'resend-held']) {
+  test(`an old log with the typed text of a ${action} line stays`, () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'prune-logs-'))
+    try {
+      const log = join(dir, `${LOG}old.txt`)
+      fs.writeFileSync(log, `${JSON.stringify({ sid: 'old', action, text: 'typed' })}\n`)
+      fs.utimesSync(log, new Date(0), new Date(0))
+      assert.equal(prune(dir).status, 0)
+      assert.ok(fs.existsSync(log))
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+}
+
 test('a missing folder is left alone', () => {
   assert.equal(prune(join(tmpdir(), `prune-logs-missing-${process.pid}`)).status, 0)
 })

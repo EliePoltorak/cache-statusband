@@ -1151,15 +1151,18 @@ export function fableLimit(body) {
   return { percentUsed: hit.percent, resetsAt: resetIso(hit.resets_at) }
 }
 
-// Never prune cache-keeper-lost-*.txt files. They may hold the only copy of a typed message. So may a log with a
-// 'not-resent' line, when writing its lost file failed: such a log stays too, as does one that cannot be read.
+// Never prune cache-keeper-lost-*.txt files. They may hold the only copy of a typed message. So may a log with
+// message text (after a crash no line says it was not sent) or a 'not-resent' line: such a log stays too, as does
+// one that cannot be read.
 export const PRUNE_LOGS_JS = `
 const fs = require('fs'), { join } = require('path')
 const [dir, age, current] = process.argv.slice(1)
 const cutoff = Date.now() - Number(age)
 const stale = (path) => {
   const stat = fs.lstatSync(path)
-  return stat.isFile() && stat.nlink === 1 && stat.mtimeMs < cutoff && !fs.readFileSync(path, 'utf8').includes('"not-resent"')
+  if (!stat.isFile() || stat.nlink !== 1 || stat.mtimeMs >= cutoff) return false
+  const log = fs.readFileSync(path, 'utf8')
+  return !log.includes('"text":') && !log.includes('"not-resent"')
 }
 try {
   if (fs.lstatSync(dir).isDirectory()) for (const name of fs.readdirSync(dir)) {
