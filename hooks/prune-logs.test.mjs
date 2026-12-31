@@ -50,6 +50,20 @@ for (const action of ['queued-head', 'queued-behind-compact', 'resend-held']) {
   })
 }
 
+// the attachment dialog's "Other" box: words typed there are logged as the answer, not as text
+test('an old log with an answer typed in the attachment dialog stays', () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'prune-logs-'))
+  try {
+    const log = join(dir, `${LOG}old.txt`)
+    fs.writeFileSync(log, `${JSON.stringify({ sid: 'old', event: 'asked', answer: 'typed' })}\n`)
+    fs.utimesSync(log, new Date(0), new Date(0))
+    assert.equal(prune(dir).status, 0)
+    assert.ok(fs.existsSync(log))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a missing folder is left alone', () => {
   assert.equal(prune(join(tmpdir(), `prune-logs-missing-${process.pid}`)).status, 0)
 })
