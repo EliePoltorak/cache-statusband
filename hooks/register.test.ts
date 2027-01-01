@@ -283,33 +283,6 @@ async function attachmentDialogAcrossClear($: any, on: any, reply: string | null
 test('a /clear while the attachment dialog is up hands the text back instead of sending it into the new chat', SETUP, ($, on) => attachmentDialogAcrossClear($, on, 'Send anyway'))
 test('an attachment dialog dismissed after a /clear does not send the message into the new chat', SETUP, ($, on) => attachmentDialogAcrossClear($, on, null))
 
-// a chat under the compaction floor goes as typed, attachment or not: no dialog about a compaction that would not run
-test("the person's cold send with an attachment on a chat under the compaction floor goes as typed, with no dialog", SETUP, async ($, on) => {
-  compactOutput = 'Not compacted · fast-jev: below 5% minimum: 2% reduction'
-  try {
-    const kept = new Map<string, unknown>()
-    const { clock, seen } = engine($, on, { label: 'A' }, kept)
-    answer(on, seen, null)
-    await clock.advance(60000)
-    kept.set('last:sid-test', { ctx: 300000, at: await clock.now(), model: 'claude-opus-5-5' })
-    await clock.advance(77 * 60000)
-    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-    await $.prompt.submit({ text: 'one', origin: COMPOSER, wait: false } as never)
-    await clock.advance(100)
-    await settle(clock, () => seen.submits.length >= 1)
-    expect(seen.compacts).toBe(1) // refused: the floor is set
-    await clock.advance(3 * 60000)
-    const r = await $.prompt.submit({ text: 'what is this', origin: COMPOSER, attachments: [{ kind: 'image', path: '/repo/a.png' }], wait: false } as never)
-    await clock.advance(100)
-    await settle(clock, () => seen.log.includes('skip-floor'))
-    expect('drop' in (r as object)).toBe(false)
-    expect(seen.asks).toBe(0)
-    expect(seen.compacts).toBe(1)
-    expect(seen.log).not.toContain('skip-media')
-  } finally {
-    compactOutput = ''
-  }
-})
 
 test('the rotator changing the seat file leaves a running chat alone: only its wake-up moves it', SETUP, async ($, on) => {
   const seat = { label: 'A' }
@@ -984,8 +957,8 @@ test('a message that arrives during the drain goes after the queued ones', async
   expect(seen.order.filter((o) => o.startsWith('send:')).map((o) => o.split('\n')[1])).toEqual(['first', 'second', 'third'])
 })
 
-// A refused compaction leaves the context as big as it was: retrying on every wake would refuse again
-test('a refused compaction sets the floor, so the next cold peer wake is skipped', async ($, on) => {
+// On a cold cache any trim saves, so a refusal holds the next try back for 2 minutes only
+test('a refused compaction does not stop the next cold peer wake from compacting', async ($, on) => {
   compactOutput = 'Not compacted · fast-jev: below 5% minimum: 2% reduction'
   try {
     const kept = new Map<string, unknown>()
@@ -1003,17 +976,15 @@ test('a refused compaction sets the floor, so the next cold peer wake is skipped
     await clock.advance(3 * 60000)
     const r = await $.prompt.submit({ text: 'two', origin: PEER, wait: false } as never)
     await clock.advance(100)
-    await settle(clock, () => seen.log.includes('skip-floor'))
-    expect('drop' in (r as object)).toBe(false) // goes through as is
-    expect(seen.compacts).toBe(1)
-    expect(seen.log).toContain('"action":"skip-floor"')
+    await settle(clock, () => seen.compacts >= 2)
+    expect('drop' in (r as object)).toBe(true) // waits for the compaction
+    expect(seen.compacts).toBe(2)
   } finally {
     compactOutput = ''
   }
 })
 
-// the person's own cold send honours the floor too: a chat the compactor would refuse again goes as typed
-test("a refused compaction sets the floor, so the person's next cold send goes as typed", async ($, on) => {
+test("a refused compaction does not stop the person's next cold send from compacting", async ($, on) => {
   compactOutput = 'Not compacted · fast-jev: below 5% minimum: 2% reduction'
   try {
     const kept = new Map<string, unknown>()
@@ -1030,11 +1001,10 @@ test("a refused compaction sets the floor, so the person's next cold send goes a
     await clock.advance(3 * 60000)
     const r = await $.prompt.submit({ text: 'two', origin: COMPOSER, wait: false } as never)
     await clock.advance(100)
-    await settle(clock, () => seen.log.includes('skip-floor'))
-    expect('drop' in (r as object)).toBe(false) // goes through as typed
-    expect(seen.compacts).toBe(1)
+    await settle(clock, () => seen.compacts >= 2)
+    expect('drop' in (r as object)).toBe(true)
+    expect(seen.compacts).toBe(2)
     expect(seen.asks).toBe(0)
-    expect(seen.log).toContain('"action":"skip-floor"')
   } finally {
     compactOutput = ''
   }
@@ -1117,8 +1087,8 @@ test('a typed /session-handoff on a cold big chat is not compacted', async ($, o
   expect(seen.log).not.toContain('skip-slash')
 })
 
-// A typed /compact the compactor refused counts too: the next cold wake does not try the same size again
-test('a refused /compact the person typed sets the floor for cold wakes', async ($, on) => {
+// A typed /compact the compactor refused counts too: a cold wake within 2 minutes does not try again
+test('a refused /compact the person typed holds back a cold wake for 2 minutes', async ($, on) => {
   compactOutput = 'Not compacted · fast-jev: below 5% minimum: 2% reduction'
   try {
     const kept = new Map<string, unknown>()
@@ -1130,10 +1100,10 @@ test('a refused /compact the person typed sets the floor for cold wakes', async 
     await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
     await $.command.run({ command: 'compact', args: '' })
     expect(seen.compacts).toBe(1)
-    await clock.advance(3 * 60000)
+    await clock.advance(60000)
     const r = await $.prompt.submit({ text: 'two', origin: PEER, wait: false } as never)
     await clock.advance(100)
-    await settle(clock, () => seen.log.includes('skip-floor'))
+    await settle(clock, () => seen.log.includes('skip-just-tried'))
     expect('drop' in (r as object)).toBe(false)
     expect(seen.compacts).toBe(1)
   } finally {
@@ -1227,7 +1197,7 @@ test('a /clear while a resend is out puts the messages back in arrival order', a
 })
 
 // A refusal that comes after the 10-minute deadline is recorded, like one that came in time
-test('a compaction refused after its deadline still sets the floor', async ($, on) => {
+test('a compaction refused after its deadline still holds back a cold wake for 2 minutes', async ($, on) => {
   compactOutput = 'Not compacted · fast-jev: below 5% minimum: 2% reduction'
   holdCompact = true
   try {
@@ -1244,10 +1214,10 @@ test('a compaction refused after its deadline still sets the floor', async ($, o
     await clock.advance(11 * 60000) // past the deadline: the queue goes as typed
     await settle(clock, () => seen.submits.length >= 1)
     releaseCompact() // and only now the compactor refuses
-    await clock.advance(3 * 60000)
+    await clock.advance(60000)
     await $.prompt.submit({ text: 'two', origin: PEER, wait: false } as never)
     await clock.advance(100)
-    await settle(clock, () => seen.log.includes('skip-floor'))
+    await settle(clock, () => seen.log.includes('skip-just-tried'))
     expect(seen.compacts).toBe(1)
   } finally {
     compactOutput = ''
@@ -2331,17 +2301,20 @@ test('the last assistant usage can report its cache window on reopen', async () 
   expect(lastContext([row(5), row(60)])?.ttl).toBe(60)
 })
 
-for (const field of ['floor', 'refusedAt']) {
-  test(`a reopened chat retains its ${field} for the growth check`, SETUP, async ($, on) => {
+// 2027-01-01: a chat last compacted to 294k went cold at 305k and was sent as typed, rewriting 332k tokens
+for (const kind of ['composer', 'peer'] as const) {
+  test(`a reopened cold chat that grew little since its last compaction still compacts first (${kind})`, SETUP, async ($, on) => {
     const kept = new Map<string, unknown>()
     const { clock, seen } = engine($, on, { label: 'A' }, kept)
-    kept.set('last:sid-test', { ctx: 300000, at: 1, [field]: 240000 })
+    kept.set('last:sid-test', { ctx: 304934, at: 1, floor: 293990, refusedAt: 293990 }) // as an older version saved it
     await clock.advance(77 * 60000)
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-    const r = await $.prompt.submit({ text: 'next', origin: COMPOSER, wait: false } as never)
-    expect('drop' in (r as object)).toBe(false)
+    const r = await $.prompt.submit({ text: 'next', origin: kind === 'peer' ? PEER : COMPOSER, wait: false } as never)
+    expect('drop' in (r as object)).toBe(true)
     await clock.advance(100)
-    expect(seen.compacts).toBe(0)
+    await settle(clock, () => seen.submits.length >= 1)
+    expect(seen.compacts).toBe(1)
+    expect(seen.submits.length).toBe(1)
   })
 }
 
