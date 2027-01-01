@@ -23,7 +23,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
     on('store.keys', () => ({ value: [...kept.keys()] }))
   } else mock.store(on)
   mock.env(on, { USERPROFILE: 'C:/Users/T', ...(desktopEntry ? { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' } : {}) })
-  const seen = { compacts: 0, submits: [] as string[], asUsers: [] as unknown[], fills: [] as { text: string; mode?: string }[], asks: 0, toasts: [] as string[], order: [] as string[], attempts: [] as string[], log: '', logPath: '', lost: [] as { path: string; len: number }[] }
+  const seen = { compacts: 0, compactArgs: [] as unknown[], submits: [] as string[], asUsers: [] as unknown[], fills: [] as { text: string; mode?: string }[], asks: 0, toasts: [] as string[], order: [] as string[], attempts: [] as string[], log: '', logPath: '', lost: [] as { path: string; len: number }[] }
   on('session.id', () => ({ value: 'sid-test' }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
@@ -37,7 +37,7 @@ function engine($: any, on: any, seat = { label: 'A' }, kept?: Map<string, unkno
   on('fs.read', (_: unknown, e: any) => ({ value: String(e.path ?? e).includes('cold-compact-log') ? seen.log : String(e.path ?? e).includes('recording.json') ? '{"on":true}' : seat.label }))
   on('command.run', (_: unknown, e: any) => {
     if (e.command === 'compact' && hookOpen()) throw new Error('called from a prompt.submit hook')
-    if (e.command === 'compact') seen.compacts++, seen.order.push('compact')
+    if (e.command === 'compact') seen.compacts++, seen.compactArgs.push(e.args), seen.order.push('compact')
     if (e.command === 'compact' && failCompact) throw new Error('compactor down')
     if (e.command === 'compact' && hangCompact) return new Promise(() => {})
     if (e.command === 'compact' && holdCompact) return new Promise((res) => (releaseCompact = () => res({ text: compactOutput })))
@@ -2314,6 +2314,7 @@ for (const kind of ['composer', 'peer'] as const) {
     await clock.advance(100)
     await settle(clock, () => seen.submits.length >= 1)
     expect(seen.compacts).toBe(1)
+    expect(seen.compactArgs).toEqual(['cache-keeper: cold cache']) // the local fast-jev patch matches this exact text
     expect(seen.submits.length).toBe(1)
   })
 }
