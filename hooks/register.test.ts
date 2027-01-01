@@ -1421,6 +1421,27 @@ test('a compaction that does not settle in 10 minutes lets the queue go as typed
   }
 })
 
+test('a failed hourly log prune still lets the fleet drop stale heartbeats', async ($, on) => {
+  const kept = new Map<string, unknown>()
+  const { clock } = engine($, on, undefined, kept)
+  const runs: any[] = []
+  on('process.run', (_: unknown, e: any) => {
+    runs.push(e)
+    throw new Error('CLI only')
+  })
+  kept.set('hb:stale', { id: 'stale', updatedAt: 1 })
+  await clock.advance(61 * 60000)
+  await start($, 1000, clock)
+  await settle(clock, () => !kept.has('hb:stale'))
+  expect(kept.has('hb:stale')).toBe(false)
+  await clock.advance(30000)
+  expect(runs.length).toBe(1)
+  const { argv, init } = runs[0]
+  expect(argv.slice(0, 2)).toEqual(['node', '-e'])
+  expect(argv.slice(3)).toEqual(['C:/Users/T/.claude-shared/state', String(30 * 86400000), 'cache-keeper-cold-compact-log-sid-test.txt'])
+  expect(init.timeoutMs).toBeGreaterThan(0)
+})
+
 test('the cold-compact log is one file per session, stamped in local time', async ($, on) => {
   const { seen } = await coldPeer($, on, 77)
   expect(seen.logPath).toMatch(/cache-keeper-cold-compact-log-sid-test\.txt$/)

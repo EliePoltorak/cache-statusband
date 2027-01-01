@@ -504,20 +504,23 @@ const LOG_MAX = 512 * 1024
 // (an eighth of LOG_KEEP: JSON escaping can grow a text up to six times)
 const LOG_TEXT = 32 * 1024
 let lostSeq = 0 // two lost messages in the same millisecond still get files of their own
+const stateDir = () => `${home.replace(/\\/g, '/')}/.claude-shared/state`
+const coldLogName = (sid) => `cache-keeper-cold-compact-log-${sid || 'unknown'}.txt`
 function coldLog($, fields) {
   const text = typeof fields.text === 'string' && fields.text.length > LOG_TEXT ? { text: fields.text.slice(0, LOG_TEXT), textLen: fields.text.length } : {}
   const sid = fields.sid || S.id
   const line = `${JSON.stringify({ t: localStamp(now), sid, ctx: S.ctx, ...fields, ...text })}\n`
-  const path = `${home.replace(/\\/g, '/')}/.claude-shared/state/cache-keeper-cold-compact-log-${sid || 'unknown'}.txt` // an existing folder: $.fs.write makes none
+  const dir = stateDir()
+  const path = `${dir}/${coldLogName(sid)}`
   logChain = logChain.then(async () => {
     try {
-      if (logDir === null) logDir = await $.fs.exists(path.slice(0, path.lastIndexOf('/')))
+      if (logDir === null) logDir = await $.fs.exists(dir)
       if (!logDir) return
       // a message neither resent nor put back has the log as its only copy: its whole text goes first to a
       // file of its own, never trimmed, so a clipped line or a failed log write cannot take it.
       if (fields.action === 'not-resent') {
         try {
-          await $.fs.write(`${home.replace(/\\/g, '/')}/.claude-shared/state/cache-keeper-lost-${sid || 'unknown'}-${now}-${++lostSeq}.txt`, fields.text)
+          await $.fs.write(`${dir}/cache-keeper-lost-${sid || 'unknown'}-${now}-${++lostSeq}.txt`, fields.text)
         } catch {
           // the log line below still records it
         }
@@ -1148,11 +1151,44 @@ export function fableLimit(body) {
   return { percentUsed: hit.percent, resetsAt: resetIso(hit.resets_at) }
 }
 
+// Never prune cache-keeper-lost-*.txt files. They may hold the only copy of a typed message. So may a log with
+// message text (after a crash no line says it was not sent), an answer (the attachment dialog takes typed words) or
+// a 'not-resent' line: such a log stays too, as does one that cannot be read.
+export const PRUNE_LOGS_JS = `
+const fs = require('fs'), { join } = require('path')
+const [dir, age, current] = process.argv.slice(1)
+const cutoff = Date.now() - Number(age)
+const stale = (path) => {
+  const stat = fs.lstatSync(path)
+  if (!stat.isFile() || stat.nlink !== 1 || !(stat.mtimeMs < cutoff)) return false
+  const log = fs.readFileSync(path, 'utf8')
+  return !log.includes('"text":') && !log.includes('"answer":') && !log.includes('"not-resent"')
+}
+try {
+  if (fs.lstatSync(dir).isDirectory()) for (const name of fs.readdirSync(dir)) {
+    if (!name.startsWith('cache-keeper-cold-compact-log-') || !name.endsWith('.txt') || name.toLowerCase() === current.toLowerCase()) continue
+    try {
+      const path = join(dir, name), held = path + '.' + process.pid + '.prune' // two runs never share it
+      if (!stale(path) || fs.existsSync(held)) continue
+      // Its chat may write between the check and the delete: check again under another name, and put a changed log
+      // back. linkSync never replaces a newer log; if there is one, the held copy stays.
+      fs.renameSync(path, held)
+      if (!stale(held)) fs.linkSync(held, path)
+      fs.unlinkSync(held)
+    } catch {}
+  }
+} catch {}`
+
+async function pruneColdLogs($) {
+  if (home) await $.process.run(['node', '-e', PRUNE_LOGS_JS, stateDir(), String(LAST_KEEP), coldLogName(S.id)], { timeoutMs: 15000 })
+}
+
 async function readFleet($) {
   const all = await $.store.keys()
   // a chat untouched for a month will not be reopened to send: drop its record
   if (now - lastPrune > 60 * MIN) {
     lastPrune = now
+    pruneColdLogs($).catch(() => {})
     for (const k of all.filter((k) => k.startsWith('last:') || k.startsWith('queued:'))) {
       const r = await $.store.get(k)
       if (!r || now - (r.at || now) > LAST_KEEP) await $.store.delete(k)
