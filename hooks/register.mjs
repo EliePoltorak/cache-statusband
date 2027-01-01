@@ -46,7 +46,6 @@ const S = {
   seat: '', // the signed-in account label the rotator last wrote
   seatChangedAt: 0, // when that label last changed: the new account's cache is empty
   reopenedAt: 0, // when this process picked the chat up from its record: a reopened chat's cache is gone
-  floor: 0, // context size right after the last compaction: what compacting can't shrink
   autoWarm: true, // false once keep warm is turned off by hand in this session
   pr: 0, // a merge-pr session's PR: keep warm stops once it merges or closes
   prCheckedAt: 0,
@@ -83,7 +82,6 @@ let draining = false // the compaction is over and the queue is being resent: th
 let liveHb = null // this session's heartbeat as the mod found it on loading: under three beats old means a reload in a live process, not a reopen
 let entry = '' // CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' for the app, 'sdk-cli' for a -p run, 'cli' for the REPL
 let logDir = null // whether the cold-compact log's folder exists (checked once): $.fs.write would make it
-let refusedAt = 0 // the context size a compaction was last refused at: no cold compact until it grows 100k past it
 let logChain = Promise.resolve() // one log write at a time in this process
 let handoffPending = false
 let seatFile = ''
@@ -291,7 +289,6 @@ function markCompacted() {
   const left = msLeft(S.lastActivity, ttlMin())
   compactedCold = compactedCold || (left !== null && left <= 0) || rotatedCold() || reopenedCold()
   justCompacted = true
-  refusedAt = 0
   S.lastActivity = 0
 }
 
@@ -330,11 +327,6 @@ async function readSeat($, adopt = false) {
     await readAccount($)
   }
   if (seat) S.seat = seat
-}
-
-// Compacting on a cold cache pays only when it frees a real share of the context
-function worthCompacting() {
-  return S.ctx >= settings.bigTokens && S.ctx - Math.max(S.floor, refusedAt) >= 100000
 }
 
 // Run off the hook: a command started inside a hook the session waits on is refused
@@ -381,7 +373,7 @@ async function resumeStep($) {
   // a queue waiting on a compaction takes it in turn, never ahead of the messages already there
   const left = msLeft(S.lastActivity, ttlMin())
   const cold = rotatedCold() || reopenedCold() || (left !== null && left <= 0)
-  if (pending || (settings.guard && cold && !justCompacted && worthCompacting() && !compacting())) {
+  if (pending || (settings.guard && cold && !justCompacted && S.ctx >= settings.bigTokens && !compacting())) {
     compactThenSend($, { text: 'Resume', origin: { kind: 'plugin', name: 'cache-keeper auto-resume' } }, true)
     return
   }
@@ -550,12 +542,14 @@ const TIMED_OUT = Symbol('timed out')
 // A slow host can still be closing the prompt hook when this runs, and refuses command.run until it has: that one refusal is
 // tried again after a wait, so a cold chat is still compacted. Any other error throws at once.
 // shortcut: three retries (1 s, 3 s, 10 s); past that the drain sends the message as typed, and the log says compact-failed
+// Tells a compactor this is a cold rewrite, where any trim saves: the local fast-jev patch drops its minimum for it. Same text there.
+export const COLD_COMPACT = 'cache-keeper: cold cache'
 const HOOK_HELD = /called from a prompt\.submit hook/i
 // `moved` says whether the chat changed since: never compact the next one
 export async function compactRetry($, moved) {
   for (let i = 0; ; i++) {
     try {
-      return await $.command.run({ command: 'compact', args: '' }) // async: a synchronous throw rejects here
+      return await $.command.run({ command: 'compact', args: COLD_COMPACT }) // async: a synchronous throw rejects here
     } catch (err) {
       const why = String((err && err.message) || err)
       if (i >= 3 || !HOOK_HELD.test(why)) throw err
@@ -588,7 +582,6 @@ async function runCompactThenSend($) {
     run.then((r) => {
       if (!late || epoch !== chatEpoch) return
       if (!refused(r)) return markCompacted()
-      refusedAt = S.ctx
       compactTriedAt = now
       rememberLast($)
     }, () => {}) // a failure after the deadline has no one waiting
@@ -605,9 +598,8 @@ async function runCompactThenSend($) {
       coldLog($, { action: 'compact-timeout', before }) // not awaited: a stalled log write must never hold the queue
       $.ui.toast('Compacting took over 10 minutes, so the message goes as typed.', { timeoutMs: 8000 })
     } else if (refused(r)) {
-      // the context did not shrink: no retry until it has grown 100k more, and the log says so
+      // the context did not shrink: no retry for 2 minutes, and the log says so
       compactTriedAt = now
-      refusedAt = S.ctx
       rememberLast($)
       if (unattended) coldLog($, { action: 'compact-skipped', before, reason: clip(String(r.text), 160) })
       $.ui.toast('Not compacted (' + clip(String(r.text), 80) + '), so the message goes as typed.', { timeoutMs: 8000 })
@@ -876,7 +868,7 @@ function myHeartbeat() {
     ctx: S.ctx,
     window: S.window,
     ttlMin: ttlMin(),
-    floor: S.floor, refusedAt, compactTriedAt,
+    compactTriedAt,
     lastActivity: S.lastActivity,
     rotated: rotatedCold() || reopenedCold(),
     // cacheState reads this as when the cache went cold
@@ -1064,7 +1056,7 @@ async function rememberLast($) {
   if (!S.id || !S.ctx) return
   try {
     // the chat's cold rewrites too, so their cost survives a reopen
-    await $.store.set('last:' + S.id, { ctx: S.ctx, at: S.lastActivity, floor: S.floor, refusedAt, compactTriedAt, model: S.model, effort: S.effort, cold: S.coldRestarts.slice(-50) })
+    await $.store.set('last:' + S.id, { ctx: S.ctx, at: S.lastActivity, compactTriedAt, model: S.model, effort: S.effort, cold: S.coldRestarts.slice(-50) })
   } catch {
     // another session holds the store's lock: the next request writes it
   }
@@ -1100,10 +1092,8 @@ async function seedFromTranscript($, path) {
     }
   }
   if (!found) return
-  const guard = liveHb && liveHb.floor !== undefined && (!last || (liveHb.updatedAt >= last.at && liveHb.updatedAt >= (last.compactTriedAt || 0))) ? liveHb : last
+  const guard = liveHb && liveHb.compactTriedAt !== undefined && (!last || (liveHb.updatedAt >= last.at && liveHb.updatedAt >= (last.compactTriedAt || 0))) ? liveHb : last
   if (guard) {
-    S.floor = Number.isSafeInteger(guard.floor) && guard.floor > 0 ? guard.floor : 0
-    refusedAt = Number.isSafeInteger(guard.refusedAt) && guard.refusedAt > 0 ? guard.refusedAt : 0
     compactTriedAt = Number.isFinite(guard.compactTriedAt) && guard.compactTriedAt <= now ? guard.compactTriedAt : 0
   }
   if (found.ttl) {
@@ -1119,7 +1109,6 @@ async function seedFromTranscript($, path) {
     // the next request writes the compacted context whatever happens: nothing to compact first.
     // A real reopen (no live heartbeat) writes it cold; markCompacted cannot tell, since lastActivity is 0 here.
     // That write is booked as the reopen's cold rewrite, though most of it would be paid after any compaction
-    S.floor = found.ctx
     if (!liveHb) compactedCold = true
     markCompacted()
   } else {
@@ -1343,7 +1332,7 @@ function statusText() {
   if (S.rateLimits.length) lines.push(`Plan limits used: ${limitsText(S.rateLimits)}.`)
   lines.push(S.fable ? `Fable weekly: ${Math.round(S.fable.percentUsed)}% used.` : `Fable weekly: no reading yet${planWhy && planWhy !== 'ok' ? ` (last check: ${planWhy})` : ''}.`)
   lines.push(`Session cost so far: ${money(S.costUsd)}. Cold restarts this session: ${S.coldRestarts.length} (${money(S.coldRestarts.reduce((a, c) => a + c.usd, 0))}).`)
-  lines.push(`Cold-send guard: ${settings.guard ? 'on' : 'off'} for contexts over ${tokens(settings.bigTokens)} tokens (a cold send compacts first, yours included, once the chat is 100k tokens past its last compaction, or past one the compactor refused; asks only when an attachment would be dropped). Alerts: ${settings.alerts ? 'on' : 'off'}.`)
+  lines.push(`Cold-send guard: ${settings.guard ? 'on' : 'off'} for contexts over ${tokens(settings.bigTokens)} tokens (a cold send compacts first, yours included; asks only when an attachment would be dropped). Alerts: ${settings.alerts ? 'on' : 'off'}.`)
   lines.push(`Auto keep warm: ${settings.autoWarmHours ? `on, until ${settings.autoWarmHours}h after the last turn, for contexts over ${tokens(settings.bigTokens)}${S.autoWarm ? '' : ' (off in this session)'}` : 'off'}.`)
   lines.push(`Settings: /${names.cache} ttl 5|60|auto, /${names.cache} guard on|off, /${names.cache} big 150k, /${names.cache} alerts on|off, /${names.cache} autowarm 8|off. Board: /${names.board}.`)
   return lines.join('\n')
@@ -1442,11 +1431,10 @@ export function register(on, options = {}) {
     S.keepWarm = false
     H.armed = false
     // the last chat's compaction says nothing about this one, and would mute its cold-send guard.
-    // A fork is a copy: what it was compacted to, or refused at, is still true of it
+    // A fork is a copy: a compaction that just failed or was refused is still true of it
     if (!fork) {
       justCompacted = false
       compactedCold = false
-      S.floor = 0
       S.ttlMin = 60
       S.ttlSource = 'default'
     }
@@ -1455,7 +1443,6 @@ export function register(on, options = {}) {
     if (e.source !== 'fork') S.ctx = 0
     if (!fork) {
       compactTriedAt = 0 // nor does its failed or refused compact hold back this one's
-      refusedAt = 0
     }
     S.coldRestarts = [] // the new chat's own, from its record below
     // the new chat's id before anything awaits, so a late compaction report for the old one is told apart
@@ -1559,14 +1546,14 @@ export function register(on, options = {}) {
     }
     // an attachment's handle lives only while this submit is in flight: a resend after compacting would drop it
     const media = Array.isArray(e.attachments) && e.attachments.length > 0
-    if (wake) return worthCompacting() && !media && !e.command && !compacting() ? compactThenSend($, e, true) : next(e)
+    if (wake) return !media && !e.command && !compacting() ? compactThenSend($, e, true) : next(e)
     // Owner 2026-11-02: an idle chat woken cold by anything but the person at the prompt (another
     // session's message, a task notification, a schedule, the desktop app's own turn) compacts
     // first, with no dialog: nobody may be there to answer it. Not this mod's own prompt (a resend from a
     // timer can come back through this hook), not a slash command (a plugin can't resubmit one), not an attachment.
     if (!maybePerson) {
       const kind = sender(e)
-      const skip = ownPrompt($, e) ? 'plugin' : notice ? 'meta' : e.command ? 'slash' : media ? 'media' : !worthCompacting() ? 'floor' : compacting() ? 'running' : now - compactTriedAt < 2 * MIN ? 'just-tried' : ''
+      const skip = ownPrompt($, e) ? 'plugin' : notice ? 'meta' : e.command ? 'slash' : media ? 'media' : compacting() ? 'running' : now - compactTriedAt < 2 * MIN ? 'just-tried' : ''
       coldLog($, { origin: kind, coldMin: Math.round((rotated ? now - S.seatChangedAt : reopened ? now - Math.min(S.reopenedAt || now, S.lastActivity + ttl * MIN) : -left) / MIN), ...(reopened ? { reopened: true } : {}), action: skip ? 'skip-' + skip : 'compact-first', ...(skip ? {} : { text: e.text }) })
       return skip ? next(e) : asPerson ? compactThenSend($, e, e.origin.kind === 'slack-ping', '', true) : compactThenSend($, e, true, kind)
     }
@@ -1579,9 +1566,9 @@ export function register(on, options = {}) {
     // A plain -p run is not dropped (dropping it could end the run); a prompt carrying context another plugin added
     // goes as typed too (a resend cannot carry it); a slash command or an @-mention prompt is not dropped
     // either (a resend could not run the command, or attach the file, and parking it in the prompt box would let a later
-    // message overtake it); a chat the compactor would refuse again (grown too little since, or a try that just failed) goes
+    // message overtake it); a chat whose compaction just failed goes
     // as typed; an attachment cannot survive a resend, so it asks, but only when a compaction would otherwise have run.
-    const skip = headless ? 'headless' : unvouched ? 'unclassified' : Array.isArray(e.context) && e.context.length ? 'context' : e.command ? 'slash' : /(^|\s)@\S/.test(String(e.text || '')) ? 'mention' : !worthCompacting() ? 'floor' : now - compactTriedAt < 2 * MIN ? 'just-tried' : media ? 'media' : ''
+    const skip = headless ? 'headless' : unvouched ? 'unclassified' : Array.isArray(e.context) && e.context.length ? 'context' : e.command ? 'slash' : /(^|\s)@\S/.test(String(e.text || '')) ? 'mention' : now - compactTriedAt < 2 * MIN ? 'just-tried' : media ? 'media' : ''
     coldLog($, { event: 'auto-compact', origin: (e.origin && e.origin.kind) || 'none', reopened, rotated, action: skip ? 'skip-' + skip : 'compact-first' })
     if (skip === 'media') {
       // Owner 2026-11-11: an attachment keeps the choice to cancel (a toast has no buttons, so this is the dialog)
@@ -1667,7 +1654,6 @@ export function register(on, options = {}) {
     if (afterCompact) {
       // the first request after a compaction writes the new, shorter context: expected,
       // but on a cache that had gone cold it is the cold rewrite, only smaller
-      S.floor = total
       if (compactedCold && written > 30000) S.coldRestarts.push({ at: now, tokens: written, usd: rewriteCost(written, S.model, ttlMin()), gapMin: 0 })
       compactedCold = false
     } else if (S.lastActivity && total > 30000 && written / total > 0.5) {
@@ -1759,7 +1745,6 @@ export function register(on, options = {}) {
       if (epoch === chatEpoch) markCompacted()
     } else if (epoch === chatEpoch) {
       // a typed /compact the compactor refused: the cold-wake path must not try the same size again
-      refusedAt = S.ctx
       compactTriedAt = now
       await rememberLast($)
     }
